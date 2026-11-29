@@ -1,0 +1,23 @@
+--- a/src/test/shell/testenv.sh
++++ b/src/test/shell/testenv.sh
+@@ -84,7 +84,10 @@
+ # Setting up the environment for Bazel integration tests.
+ #
+ [ -z "$TEST_SRCDIR" ] && log_fatal "TEST_SRCDIR not set!"
+-BAZEL_RUNFILES="$TEST_SRCDIR/_main"
++# io_bazel is not necessarily the main repository, so find its runfiles root
++# through the repository mapping rather than assuming "_main".
++BAZEL_RUNFILES="$(rlocation io_bazel/src/test/shell/testenv.sh)"
++BAZEL_RUNFILES="${BAZEL_RUNFILES%/src/test/shell/testenv.sh}"
+ 
+ # WORKSPACE file
+ workspace_file="${BAZEL_RUNFILES}/WORKSPACE"
+@@ -94,6 +97,8 @@
+ 
+ # Tools directory location
+ tools_dir="$(dirname $(rlocation io_bazel/tools/BUILD))"
++# Fail early rather than let copy_tools_directory copy "/*".
++[[ -f "${tools_dir}/BUILD" ]] || log_fatal "Unable to find io_bazel/tools/BUILD"
+ 
+ # Platforms
+ default_host_platform="@@platforms//host:host"

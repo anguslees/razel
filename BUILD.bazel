@@ -112,6 +112,7 @@ rust_binary(
         "--check-cfg=cfg(test)",
     ],
     version = "0.1.0",
+    visibility = ["//tests/bazel_upstream:__pkg__"],
     deps = all_crate_deps(normal = True) + [":build_event_stream_rust_proto"],
 )
 
