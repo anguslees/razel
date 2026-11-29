@@ -1,11 +1,12 @@
-# BUILD file for @io_bazel, the upstream Bazel source tree.
+# BUILD.bazel file for every package of @io_bazel, the upstream Bazel source
+# tree.
 #
-# MODULE.bazel renames the upstream BUILD files, which build Bazel itself, so
-# that this package owns the whole tree. It provides what upstream tests need
-# under their upstream paths: label //pkg:name is @io_bazel//:pkg/name.
+# Upstream BUILD files build Bazel itself, so MODULE.bazel copies this file
+# next to each of them, and Bazel prefers it. It defines only what upstream
+# tests need, with their upstream labels; see defs.bzl.
 
-load("@razel//tests/bazel_upstream:defs.bzl", "upstream_overlay")
+load("@razel//tests/bazel_upstream:defs.bzl", "upstream_package")
 
 package(default_visibility = ["//visibility:public"])
 
-upstream_overlay()
+upstream_package()

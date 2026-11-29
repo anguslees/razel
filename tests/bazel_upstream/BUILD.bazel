@@ -1,13 +1,12 @@
 # Upstream Bazel's shell integration tests, run against razel.
 #
-# Upstream package //src/test/X is mirrored as //tests/bazel_upstream/X, and
-# each mirror has a test suite named after its package:
+# The tests keep their upstream labels in @io_bazel, the upstream source tree:
 #
-#   bazel test //tests/bazel_upstream                       # Every test.
-#   bazel test //tests/bazel_upstream/shell/integration     # One package.
-#   bazel test //tests/bazel_upstream/shell/integration:bazel_query_test
+#   bazel test @io_bazel//src/test/shell/...                      # Every test.
+#   bazel test @io_bazel//src/test/shell/integration:all          # One package.
+#   bazel test @io_bazel//src/test/shell/integration:bazel_query_test
 #
-# Tests are tagged "manual" to keep them out of //.... Tests tagged
+# Being in an external repository keeps them out of //.... Tests tagged
 # "bazel_upstream_incomplete" depend on upstream targets that are built from
 # Bazel's sources and are not available here; see "missing" in
 # upstream_tests.bzl. Upstream tags still apply, so filter with e.g.
@@ -15,17 +14,11 @@
 #
 # The upstream source archive is the io_bazel repository in MODULE.bazel, and
 # patches/ holds the patches applied to it. After changing either, regenerate
-# upstream_tests.bzl and the mirrored packages with:
+# upstream_tests.bzl with:
 #
 #   python3 tests/bazel_upstream/generate.py
 
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
-load(":defs.bzl", "upstream_test_suite")
-
-exports_files(
-    ["launcher.sh"],
-    visibility = [":__subpackages__"],
-)
 
 # The binary that upstream tests run as `bazel`. To tell harness problems
 # from razel problems, run the tests against Bazel itself with
@@ -33,7 +26,7 @@ exports_files(
 label_flag(
     name = "bazel",
     build_setting_default = "//:razel",
-    visibility = ["@io_bazel//:__pkg__"],
+    visibility = ["@io_bazel//src:__pkg__"],
 )
 
 _RELEASE_PLATFORMS = {
@@ -64,5 +57,3 @@ sh_binary(
     # Only download a release when asked to.
     tags = ["manual"],
 )
-
-upstream_test_suite(name = "bazel_upstream")

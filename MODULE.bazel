@@ -81,10 +81,13 @@ http_archive(
     dev_dependency = True,
     integrity = "sha256-pv1Z9aNFfQfBI+KxwrUTWa0gYwo3mKI4wyd6i8bPjTQ=",
     patch_args = ["-p1"],
-    # Upstream BUILD files build Bazel itself, so rename them and let build_file
-    # own the whole tree. The overlay restores them as generated files.
+    # Upstream BUILD files build Bazel itself, so put a copy of build_file
+    # next to each one as BUILD.bazel, which Bazel prefers. This keeps
+    # upstream's packages, and its BUILD files as source files. First move
+    # the few upstream BUILD.bazel files out of the way.
     patch_cmds = [
-        "find . -type f \\( -name BUILD -o -name BUILD.bazel \\) ! -path ./BUILD.bazel -exec sh -c 'for f; do mv \"$f\" \"$f.upstream\"; done' sh {} +",
+        "find . -mindepth 2 -type f -name BUILD.bazel -exec sh -c 'for f; do mv \"$f\" \"$f.upstream\"; done' sh {} +",
+        "find . -mindepth 2 -type f \\( -name BUILD -o -name BUILD.bazel.upstream \\) -exec sh -c 'for f; do cp \"$0\" \"${f%/*}/BUILD.bazel\"; done' \"$PWD/BUILD.bazel\" {} +",
     ],
     patches = ["//tests/bazel_upstream:patches/testenv_runfiles.patch"],
     strip_prefix = "bazel-9.3.2",
