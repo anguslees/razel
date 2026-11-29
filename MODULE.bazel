@@ -80,7 +80,6 @@ http_archive(
     build_file = "//tests/bazel_upstream:io_bazel.BUILD.bazel",
     dev_dependency = True,
     integrity = "sha256-pv1Z9aNFfQfBI+KxwrUTWa0gYwo3mKI4wyd6i8bPjTQ=",
-    patch_args = ["-p1"],
     # Upstream BUILD files build Bazel itself, so put a copy of build_file
     # next to each one as BUILD.bazel, which Bazel prefers. This keeps
     # upstream's packages, and its BUILD files as source files. First move
@@ -89,6 +88,7 @@ http_archive(
         "find . -mindepth 2 -type f -name BUILD.bazel -exec sh -c 'for f; do mv \"$f\" \"$f.upstream\"; done' sh {} +",
         "find . -mindepth 2 -type f \\( -name BUILD -o -name BUILD.bazel.upstream \\) -exec sh -c 'for f; do cp \"$0\" \"${f%/*}/BUILD.bazel\"; done' \"$PWD/BUILD.bazel\" {} +",
     ],
+    patch_strip = 1,
     patches = ["//tests/bazel_upstream:patches/testenv_runfiles.patch"],
     strip_prefix = "bazel-9.3.2",
     urls = ["https://github.com/bazelbuild/bazel/archive/refs/tags/9.3.2.tar.gz"],
