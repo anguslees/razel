@@ -310,6 +310,69 @@ fn flushes_interrupted_stream() {
 }
 
 #[test]
+fn reports_startup_options() {
+    let temp = TempDir::new().unwrap();
+    let json = temp.path().join("startup.json");
+    let parse_error_json = temp.path().join("startup-parse-error.json");
+
+    Command::new(assert_cmd::cargo::cargo_bin!("razel"))
+        .args([
+            "--nohome_rc",
+            "--output_base",
+            "/tmp/razel_output_base",
+            "--bazelrc=/dev/null",
+            "version",
+        ])
+        .arg(format!("--build_event_json_file={}", json.display()))
+        .assert()
+        .success();
+    let startup_options = [
+        "--nohome_rc",
+        "--output_base=/tmp/razel_output_base",
+        "--bazelrc=/dev/null",
+    ];
+    let options = &read_json_events(&json)[2]["optionsParsed"];
+    assert_eq!(
+        options["startupOptions"],
+        serde_json::json!(startup_options)
+    );
+    assert_eq!(
+        options["explicitStartupOptions"],
+        serde_json::json!(startup_options)
+    );
+    assert_eq!(
+        options["explicitCmdLine"],
+        serde_json::json!([format!("--build_event_json_file={}", json.display())])
+    );
+
+    // Without an expression, query fails to parse, but still reports its startup options apart
+    // from its command options.
+    Command::new(assert_cmd::cargo::cargo_bin!("razel"))
+        .args(["--nohome_rc", "--bazelrc", "/dev/null", "query"])
+        .arg(format!(
+            "--build_event_json_file={}",
+            parse_error_json.display()
+        ))
+        .assert()
+        .code(2);
+    assert_command_line_error(&parse_error_json);
+    let events = read_json_events(&parse_error_json);
+    assert_eq!(events[0]["started"]["command"], "query");
+    let options = &events[2]["optionsParsed"];
+    assert_eq!(
+        options["startupOptions"],
+        serde_json::json!(["--nohome_rc", "--bazelrc=/dev/null"])
+    );
+    assert_eq!(
+        options["explicitCmdLine"],
+        serde_json::json!([format!(
+            "--build_event_json_file={}",
+            parse_error_json.display()
+        )])
+    );
+}
+
+#[test]
 fn reports_patterns_and_command_failure() {
     let temp = TempDir::new().unwrap();
     let json = temp.path().join("failed.json");

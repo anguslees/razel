@@ -47,6 +47,7 @@ struct Invocation {
     host: String,
     patterns: Vec<String>,
     start_time: Timestamp,
+    startup_options: Vec<String>,
     user: String,
     uuid: String,
     working_directory: String,
@@ -247,6 +248,7 @@ impl Invocation {
             host: hostname(),
             patterns,
             start_time: timestamp_now(),
+            startup_options: cli.startup.canonical(),
             user: username(),
             uuid: Uuid::new_v4().to_string(),
             working_directory: working_directory.display().to_string(),
@@ -262,7 +264,8 @@ impl Invocation {
             .await
             .context("failed to find the workspace directory for BEP")?
             .unwrap_or_else(|| working_directory.clone());
-        let command = args
+        let (startup_options, command_args) = crate::startup::partition_unparsed(args);
+        let command = command_args
             .iter()
             .find(|arg| {
                 matches!(
@@ -275,10 +278,11 @@ impl Invocation {
         Ok(Self {
             args: args.to_vec(),
             command,
-            explicit_options: explicit_options_for_parse_error(args),
+            explicit_options: explicit_options_for_parse_error(&command_args),
             host: hostname(),
             patterns: Vec::new(),
             start_time: timestamp_now(),
+            startup_options,
             user: username(),
             uuid: Uuid::new_v4().to_string(),
             working_directory: working_directory.display().to_string(),
@@ -422,8 +426,9 @@ impl State {
             last_message: false,
             payload: Some(proto::build_event::Payload::OptionsParsed(
                 proto::OptionsParsed {
-                    startup_options: Vec::new(),
-                    explicit_startup_options: Vec::new(),
+                    // Razel doesn't read rc files yet, so every startup option is explicit.
+                    startup_options: self.invocation.startup_options.clone(),
+                    explicit_startup_options: self.invocation.startup_options.clone(),
                     cmd_line: self.invocation.explicit_options.clone(),
                     explicit_cmd_line: self.invocation.explicit_options.clone(),
                     invocation_policy: None,
@@ -859,6 +864,7 @@ mod tests {
             host: String::new(),
             patterns: vec!["//:target".to_owned()],
             start_time: timestamp_now(),
+            startup_options: Vec::new(),
             user: String::new(),
             uuid: String::new(),
             working_directory: String::new(),
