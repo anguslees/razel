@@ -75,11 +75,12 @@ bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 http_archive(
-    # Upstream tests find their runfiles under this repository name.
+    # Upstream tests find their runfiles under this repository name. Keep its
+    # version, and that of bazel_release_* below, in step with .bazelversion.
     name = "io_bazel",
     build_file = "//tests/bazel_upstream:io_bazel.BUILD.bazel",
     dev_dependency = True,
-    integrity = "sha256-pv1Z9aNFfQfBI+KxwrUTWa0gYwo3mKI4wyd6i8bPjTQ=",
+    integrity = "sha256-tZrt7J3sYmx3eUiE9UCjosJ4lu2VfISBKonKWnZiYcg=",
     # Upstream BUILD files build Bazel itself, so put a copy of build_file
     # next to each one as BUILD.bazel, which Bazel prefers. This keeps
     # upstream's packages, and its BUILD files as source files. First move
@@ -90,8 +91,8 @@ http_archive(
     ],
     patch_strip = 1,
     patches = ["//tests/bazel_upstream:patches/testenv_runfiles.patch"],
-    strip_prefix = "bazel-9.3.2",
-    urls = ["https://github.com/bazelbuild/bazel/archive/refs/tags/9.3.2.tar.gz"],
+    strip_prefix = "bazel-9.3.3",
+    urls = ["https://github.com/bazelbuild/bazel/archive/refs/tags/9.3.3.tar.gz"],
 )
 
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
@@ -104,12 +105,12 @@ http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_
         downloaded_file_path = "bazel",
         executable = True,
         sha256 = sha256,
-        urls = ["https://github.com/bazelbuild/bazel/releases/download/9.3.2/bazel-9.3.2-" + platform],
+        urls = ["https://github.com/bazelbuild/bazel/releases/download/9.3.3/bazel-9.3.3-" + platform],
     )
     for platform, sha256 in {
-        "darwin-arm64": "33fc3b489d159a86be0b465e9d1a58e5d03d2cc55faa87d8a19cd4de0a65f569",
-        "darwin-x86_64": "b6560debbfff9dfb6a52b7aea6fce1465f737790fe4b99c0bb2c6059390c0dbb",
-        "linux-arm64": "13d5677509ac5e52f28139d76b1343e8a4aa494451558222599abbb86bff92cb",
-        "linux-x86_64": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06",
+        "darwin-arm64": "5bcb76f9e94651f1eeec72243a69b03b4cd589c104611c583a59d4abbf9ea15a",
+        "darwin-x86_64": "091ff8dd8ccda4cb0bd79af66b353d47d4f5d36de507fe0ac94c99ea918c17b3",
+        "linux-arm64": "41349440c343005f0531ad128df3d3da58e39d5b50bda3eb495e186c2e0bd23b",
+        "linux-x86_64": "24f30faa845410547a4fdeaa8d083e2eb9e95438b996ca76a0102ff8ef171334",
     }.items()
 ]
