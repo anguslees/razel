@@ -68,3 +68,48 @@ crate.from_cargo(
     platform_triples = _PLATFORM_TRIPLES,
 )
 use_repo(crate, "crates")
+
+# Upstream Bazel's integration tests, run against razel by //tests/bazel_upstream.
+bazel_dep(name = "rules_shell", version = "0.8.0", dev_dependency = True)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    # Upstream tests find their runfiles under this repository name.
+    name = "io_bazel",
+    build_file = "//tests/bazel_upstream:io_bazel.BUILD.bazel",
+    dev_dependency = True,
+    integrity = "sha256-pv1Z9aNFfQfBI+KxwrUTWa0gYwo3mKI4wyd6i8bPjTQ=",
+    # Upstream BUILD files build Bazel itself, so put a copy of build_file
+    # next to each one as BUILD.bazel, which Bazel prefers. This keeps
+    # upstream's packages, and its BUILD files as source files. First move
+    # the few upstream BUILD.bazel files out of the way.
+    patch_cmds = [
+        "find . -mindepth 2 -type f -name BUILD.bazel -exec sh -c 'for f; do mv \"$f\" \"$f.upstream\"; done' sh {} +",
+        "find . -mindepth 2 -type f \\( -name BUILD -o -name BUILD.bazel.upstream \\) -exec sh -c 'for f; do cp \"$0\" \"${f%/*}/BUILD.bazel\"; done' \"$PWD/BUILD.bazel\" {} +",
+    ],
+    patch_strip = 1,
+    patches = ["//tests/bazel_upstream:patches/testenv_runfiles.patch"],
+    strip_prefix = "bazel-9.3.2",
+    urls = ["https://github.com/bazelbuild/bazel/archive/refs/tags/9.3.2.tar.gz"],
+)
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+# Bazel releases matching io_bazel, to check the test harness against Bazel.
+[
+    http_file(
+        name = "bazel_release_" + platform.replace("-", "_"),
+        dev_dependency = True,
+        downloaded_file_path = "bazel",
+        executable = True,
+        sha256 = sha256,
+        urls = ["https://github.com/bazelbuild/bazel/releases/download/9.3.2/bazel-9.3.2-" + platform],
+    )
+    for platform, sha256 in {
+        "darwin-arm64": "33fc3b489d159a86be0b465e9d1a58e5d03d2cc55faa87d8a19cd4de0a65f569",
+        "darwin-x86_64": "b6560debbfff9dfb6a52b7aea6fce1465f737790fe4b99c0bb2c6059390c0dbb",
+        "linux-arm64": "13d5677509ac5e52f28139d76b1343e8a4aa494451558222599abbb86bff92cb",
+        "linux-x86_64": "2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06",
+    }.items()
+]

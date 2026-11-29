@@ -1,0 +1,59 @@
+# Upstream Bazel's shell integration tests, run against razel.
+#
+# The tests keep their upstream labels in @io_bazel, the upstream source tree:
+#
+#   bazel test @io_bazel//src/test/shell/...                      # Every test.
+#   bazel test @io_bazel//src/test/shell/integration:all          # One package.
+#   bazel test @io_bazel//src/test/shell/integration:bazel_query_test
+#
+# Being in an external repository keeps them out of //.... Tests tagged
+# "bazel_upstream_incomplete" depend on upstream targets that are built from
+# Bazel's sources and are not available here; see "missing" in
+# upstream_tests.bzl. Upstream tags still apply, so filter with e.g.
+# --test_tag_filters=-no_macos,-bazel_upstream_incomplete.
+#
+# The upstream source archive is the io_bazel repository in MODULE.bazel, and
+# patches/ holds the patches applied to it. After changing either, regenerate
+# upstream_tests.bzl with:
+#
+#   python3 tests/bazel_upstream/generate.py
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+# The binary that upstream tests run as `bazel`. To tell harness problems
+# from razel problems, run the tests against Bazel itself with
+#   --//tests/bazel_upstream:bazel=//tests/bazel_upstream:bazel_release
+label_flag(
+    name = "bazel",
+    build_setting_default = "//:razel",
+    visibility = ["@io_bazel//src:__pkg__"],
+)
+
+_RELEASE_PLATFORMS = {
+    "darwin_arm64": ("macos", "aarch64"),
+    "darwin_x86_64": ("macos", "x86_64"),
+    "linux_arm64": ("linux", "aarch64"),
+    "linux_x86_64": ("linux", "x86_64"),
+}
+
+[
+    config_setting(
+        name = platform,
+        constraint_values = [
+            "@platforms//cpu:" + cpu,
+            "@platforms//os:" + os,
+        ],
+    )
+    for platform, (os, cpu) in _RELEASE_PLATFORMS.items()
+]
+
+# The Bazel release that matches the upstream tests.
+sh_binary(
+    name = "bazel_release",
+    srcs = select({
+        ":" + platform: ["@bazel_release_%s//file" % platform]
+        for platform in _RELEASE_PLATFORMS
+    }),
+    # Only download a release when asked to.
+    tags = ["manual"],
+)
