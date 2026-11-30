@@ -202,66 +202,6 @@ impl StartupOptions {
     }
 }
 
-/// Finds the startup options before the command when full parsing failed, for reporting the
-/// failure. Returns the startup options in canonical form, and the other arguments.
-pub(crate) fn partition_unparsed(args: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut startup = Vec::new();
-    let mut others = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        // The command ends the startup options.
-        if !arg.starts_with('-') || arg == "--" {
-            others.push(arg.clone());
-            break;
-        }
-        match Unparsed::new(arg) {
-            Some(Unparsed::Complete(arg)) => startup.push(arg.to_string()),
-            Some(Unparsed::NeedsValue(option)) => {
-                if let Some(value) = args.next() {
-                    startup.push(StartupArg::string(option, value.clone()).to_string());
-                }
-            }
-            None => others.push(arg.clone()),
-        }
-    }
-    others.extend(args.cloned());
-    (startup, others)
-}
-
-/// A startup option in an argument that full parsing didn't accept.
-enum Unparsed {
-    Complete(StartupArg),
-    /// An option whose value is the next argument.
-    NeedsValue(&'static StartupOption),
-}
-
-impl Unparsed {
-    fn new(arg: &str) -> Option<Self> {
-        let flag = arg.strip_prefix("--")?;
-        let (name, value) = match flag.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (flag, None),
-        };
-        STARTUP_OPTIONS
-            .iter()
-            .find_map(|option| match (&option.kind, value) {
-                (Kind::Boolean { .. }, None) if name == option.name => {
-                    Some(Self::Complete(StartupArg::boolean(option, true)))
-                }
-                (Kind::Boolean { negation }, None) if name == *negation => {
-                    Some(Self::Complete(StartupArg::boolean(option, false)))
-                }
-                (Kind::Value | Kind::Values, Some(value)) if name == option.name => {
-                    Some(Self::Complete(StartupArg::string(option, value.to_owned())))
-                }
-                (Kind::Value | Kind::Values, None) if name == option.name => {
-                    Some(Self::NeedsValue(option))
-                }
-                _ => None,
-            })
-    }
-}
-
 impl StartupArg {
     fn boolean(option: &'static StartupOption, enabled: bool) -> Self {
         Self {
@@ -584,40 +524,5 @@ mod tests {
         if let Some(home) = std::env::home_dir() {
             assert_eq!(path_from_flag("~/.bazelrc"), home.join(".bazelrc"));
         }
-    }
-
-    #[test]
-    fn unparsed_startup_options_are_found_before_the_command() {
-        let args = [
-            "--nohome_rc",
-            "--bazelrc",
-            "/tmp/bazelrc",
-            "--build_event_json_file=events.json",
-            "--host_jvm_args=-Xmx4g",
-            "--batch=1",
-            "query",
-            "--batch",
-            "--unknown",
-        ]
-        .map(str::to_owned);
-        assert_eq!(
-            partition_unparsed(&args),
-            (
-                vec![
-                    "--nohome_rc".to_owned(),
-                    "--bazelrc=/tmp/bazelrc".to_owned(),
-                    "--host_jvm_args=-Xmx4g".to_owned(),
-                ],
-                [
-                    "--build_event_json_file=events.json",
-                    "--batch=1",
-                    "query",
-                    "--batch",
-                    "--unknown",
-                ]
-                .map(str::to_owned)
-                .to_vec()
-            )
-        );
     }
 }

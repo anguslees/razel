@@ -373,6 +373,22 @@ fn reports_startup_options() {
 }
 
 #[test]
+fn parse_error_takes_option_values_like_the_parser() {
+    let temp = TempDir::new().unwrap();
+    let existing = temp.path().join("existing.txt");
+    fs::write(&existing, "keep\n").unwrap();
+
+    // The second argument is a JVM argument, not a BEP output, so the file is left alone.
+    Command::new(assert_cmd::cargo::cargo_bin!("razel"))
+        .arg("--host_jvm_args")
+        .arg(format!("--build_event_json_file={}", existing.display()))
+        .arg("query")
+        .assert()
+        .code(2);
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep\n");
+}
+
+#[test]
 fn reports_patterns_and_command_failure() {
     let temp = TempDir::new().unwrap();
     let json = temp.path().join("failed.json");
