@@ -123,8 +123,7 @@ impl BepHandle {
 }
 
 pub(crate) async fn report_command_line_error(args: &[String]) -> Result<()> {
-    let mut command_line = UnparsedCommandLine::new(args);
-    let paths = std::mem::take(&mut command_line.paths);
+    let (command_line, paths) = UnparsedCommandLine::new(args);
     if paths.is_empty() {
         return Ok(());
     }
@@ -322,16 +321,17 @@ struct UnparsedCommandLine {
     startup_options: Vec<String>,
     /// The other options, with full names and `=` values if they are known.
     explicit_options: Vec<String>,
-    paths: OutputPaths,
 }
 
 impl UnparsedCommandLine {
-    fn new(args: &[String]) -> Self {
+    /// Reads the command line, and the BEP outputs that it asks for.
+    fn new(args: &[String]) -> (Self, OutputPaths) {
         let mut cli = Cli::command();
         // Gives each subcommand the global options, and each option its number of values.
         cli.build();
 
         let mut command_line = Self::default();
+        let mut paths = OutputPaths::default();
         // Before the command come startup options and razel's global options.
         let mut options = cli.get_arguments().collect::<Vec<_>>();
         let mut after_command = false;
@@ -343,7 +343,7 @@ impl UnparsedCommandLine {
             }
             let Some((option, value)) = find_option(&options, arg) else {
                 if arg.starts_with('-') {
-                    // Unknown options, and options with unexpected values, are reported as given.
+                    // Unknown options, and options in a form Bazel rejects, are reported as given.
                     command_line.explicit_options.push(arg.clone());
                 } else if !after_command {
                     after_command = true;
@@ -362,13 +362,14 @@ impl UnparsedCommandLine {
                 continue;
             };
             let value = match value {
-                Some(value) => Some(value.to_owned()),
-                None if takes_next_value(option, args.as_slice().first()) => args.next().cloned(),
-                None => None,
+                None if takes_next_value(option, args.as_slice().first()) => {
+                    args.next().map(String::as_str)
+                }
+                value => value,
             };
 
-            if let Some(path) = command_line.paths.path_mut(option)
-                && let Some(value) = value.as_ref().filter(|value| !value.is_empty())
+            if let Some(path) = paths.path_mut(option)
+                && let Some(value) = value.filter(|value| !value.is_empty())
             {
                 *path = Some(value.into());
             }
@@ -387,7 +388,7 @@ impl UnparsedCommandLine {
                 command_line.startup_options.push(canonical);
             }
         }
-        command_line
+        (command_line, paths)
     }
 }
 
@@ -396,26 +397,27 @@ fn find_option<'option, 'arg>(
     options: &[&'option Arg],
     arg: &'arg str,
 ) -> Option<(&'option Arg, Option<&'arg str>)> {
-    let (option, value) = if let Some(flag) = arg.strip_prefix("--") {
+    if let Some(flag) = arg.strip_prefix("--") {
         let (name, value) = flag
             .split_once('=')
             .map_or((flag, None), |(name, value)| (name, Some(value)));
         let option = options
             .iter()
+            .copied()
             .find(|option| option.get_long() == Some(name))?;
-        (option, value)
-    } else {
-        let mut chars = arg.strip_prefix('-')?.chars();
-        let short = chars.next()?;
-        let option = options
-            .iter()
-            .find(|option| option.get_short() == Some(short))?;
-        // Like Clap, accept `-cdbg` and `-c=dbg`.
-        let value = chars.as_str();
-        let value = value.strip_prefix('=').unwrap_or(value);
-        (option, (!value.is_empty()).then_some(value))
+        return (value.is_none() || option.get_action().takes_values()).then_some((option, value));
+    }
+
+    // Like Bazel, a short option is the single character alone, as in `-c opt`.
+    let mut chars = arg.strip_prefix('-')?.chars();
+    let (Some(short), None) = (chars.next(), chars.next()) else {
+        return None;
     };
-    (value.is_none() || option.get_action().takes_values()).then_some((option, value))
+    let option = options
+        .iter()
+        .copied()
+        .find(|option| option.get_short() == Some(short))?;
+    Some((option, None))
 }
 
 /// Whether an option without a value in its argument takes the next argument, as Clap does.
@@ -1007,13 +1009,13 @@ mod tests {
         assert!(parsed_explicit_options(&["query", "//:target"]).is_empty());
     }
 
-    fn unparsed(args: &[&str]) -> UnparsedCommandLine {
+    fn unparsed(args: &[&str]) -> (UnparsedCommandLine, OutputPaths) {
         UnparsedCommandLine::new(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
     }
 
     #[test]
     fn parse_error_fallback_keeps_values_of_shared_build_flags() {
-        let command_line = unparsed(&[
+        let (command_line, paths) = unparsed(&[
             "cquery",
             "-c",
             "dbg",
@@ -1022,6 +1024,9 @@ mod tests {
             "--query_file",
             "q.txt",
             "--unknown",
+            // Like Bazel, a short option doesn't include its value.
+            "-copt",
+            "-c=opt",
             "//:target",
         ]);
         assert_eq!(command_line.command, "cquery");
@@ -1032,15 +1037,18 @@ mod tests {
                 "--compilation_mode=dbg",
                 "--define=a=1",
                 "--query_file=q.txt",
-                "--unknown"
+                "--unknown",
+                "-copt",
+                "-c=opt",
             ]
         );
+        assert!(paths.is_empty());
     }
 
     #[test]
     fn parse_error_fallback_takes_values_like_clap() {
         // A JVM argument that looks like a BEP option is not a BEP output.
-        let command_line = unparsed(&[
+        let (command_line, paths) = unparsed(&[
             "--host_jvm_args",
             "--build_event_json_file=existing.txt",
             "query",
@@ -1051,10 +1059,10 @@ mod tests {
             ["--host_jvm_args=--build_event_json_file=existing.txt"]
         );
         assert!(command_line.explicit_options.is_empty());
-        assert!(command_line.paths.is_empty());
+        assert!(paths.is_empty());
 
         // The value of a global option is not the command.
-        let command_line = unparsed(&[
+        let (command_line, paths) = unparsed(&[
             "--build_event_json_file",
             "events.json",
             "--host_jvm_args",
@@ -1068,15 +1076,12 @@ mod tests {
             command_line.explicit_options,
             ["--build_event_json_file=events.json", "--unknown"]
         );
-        assert_eq!(
-            command_line.paths.json.as_deref(),
-            Some(Path::new("events.json"))
-        );
+        assert_eq!(paths.json.as_deref(), Some(Path::new("events.json")));
     }
 
     #[test]
     fn parse_error_fallback_finds_startup_options_before_the_command() {
-        let command_line = unparsed(&[
+        let (command_line, paths) = unparsed(&[
             "--nohome_rc",
             "--bazelrc",
             "/tmp/bazelrc",
@@ -1104,24 +1109,19 @@ mod tests {
                 "--build_event_text_file=events.txt",
             ]
         );
-        assert_eq!(
-            command_line.paths.json.as_deref(),
-            Some(Path::new("events.json"))
-        );
-        assert_eq!(
-            command_line.paths.text.as_deref(),
-            Some(Path::new("events.txt"))
-        );
-        assert!(command_line.paths.binary.is_none());
+        assert_eq!(paths.json.as_deref(), Some(Path::new("events.json")));
+        assert_eq!(paths.text.as_deref(), Some(Path::new("events.txt")));
+        assert!(paths.binary.is_none());
 
         // An unknown command only has razel's global options.
-        let command_line = unparsed(&["bogus", "--nohome_rc", "--build_event_json_file=x"]);
+        let (command_line, paths) =
+            unparsed(&["bogus", "--nohome_rc", "--build_event_json_file=x"]);
         assert_eq!(command_line.command, "");
         assert!(command_line.startup_options.is_empty());
         assert_eq!(
             command_line.explicit_options,
             ["--nohome_rc", "--build_event_json_file=x"]
         );
-        assert_eq!(command_line.paths.json.as_deref(), Some(Path::new("x")));
+        assert_eq!(paths.json.as_deref(), Some(Path::new("x")));
     }
 }
