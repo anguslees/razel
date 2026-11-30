@@ -84,6 +84,61 @@ pub enum Commands {
     Query(QueryArgs),
     /// Queries the configured target graph
     Cquery(CqueryArgs),
+    /// Removes output files, of which razel writes none yet
+    Clean(CleanArgs),
+    /// Stops the server, which razel doesn't have
+    Shutdown(ShutdownArgs),
+}
+
+/// Options of `clean`, like Bazel's. Razel doesn't write output files or run a server yet, so
+/// they have no effect.
+#[derive(Args, Debug)]
+pub struct CleanArgs {
+    /// Remove the entire output tree, and stop the server
+    #[arg(
+        long,
+        require_equals = true,
+        default_missing_value = "true",
+        num_args(0..=1),
+        value_name = "BOOL",
+        value_parser = bazel::config::parse_bool,
+        overrides_with = "noexpunge"
+    )]
+    expunge: Option<bool>,
+    // Like Bazel, a negated boolean takes no value.
+    #[arg(long, hide = true)]
+    noexpunge: bool,
+    /// Remove output files in the background
+    #[arg(
+        id = "async",
+        long = "async",
+        require_equals = true,
+        default_missing_value = "true",
+        num_args(0..=1),
+        value_name = "BOOL",
+        value_parser = bazel::config::parse_bool,
+        overrides_with = "noasync"
+    )]
+    asynchronous: Option<bool>,
+    #[arg(long, hide = true)]
+    noasync: bool,
+    /// Expands to --expunge --async
+    #[arg(long = "expunge_async")]
+    expunge_async: bool,
+}
+
+/// Options of `shutdown`, like Bazel's. Razel has no server, so they have no effect.
+#[derive(Args, Debug)]
+pub struct ShutdownArgs {
+    /// If non-zero, only stop the server if it uses more than this many MB of memory
+    #[arg(
+        long = "iff_heap_size_greater_than",
+        default_value_t = 0,
+        value_name = "MB",
+        // Like Bazel, take the next argument as the value even if it starts with `-`.
+        allow_hyphen_values = true
+    )]
+    iff_heap_size_greater_than: i32,
 }
 
 /// Options of every query command, like Bazel's `CommonQueryOptions`.
@@ -342,6 +397,74 @@ fn verify_cli() {
         };
         assert_eq!(build.cpu, "arm");
         assert_eq!(build.defines, [("feature".to_owned(), "on".to_owned())]);
+    }
+}
+
+#[test]
+fn clean_accepts_bazel_options() {
+    let clean = |args: &[&str]| {
+        let cli = Cli::try_parse_from(["razel", "clean"].iter().chain(args))?;
+        match cli.command {
+            Commands::Clean(clean) => Ok::<_, clap::Error>(clean),
+            _ => unreachable!(),
+        }
+    };
+
+    let options = clean(&[]).unwrap();
+    assert_eq!(options.expunge, None);
+    assert!(!options.noexpunge);
+    assert_eq!(options.asynchronous, None);
+    assert!(!options.noasync);
+    assert!(!options.expunge_async);
+
+    assert_eq!(clean(&["--expunge"]).unwrap().expunge, Some(true));
+    assert_eq!(clean(&["--expunge=no"]).unwrap().expunge, Some(false));
+    assert_eq!(clean(&["--async=1"]).unwrap().asynchronous, Some(true));
+    assert!(clean(&["--expunge_async"]).unwrap().expunge_async);
+
+    // The last of a boolean and its negation wins.
+    let options = clean(&["--expunge", "--noexpunge", "--noasync", "--async"]).unwrap();
+    assert_eq!(options.expunge, None);
+    assert!(options.noexpunge);
+    assert_eq!(options.asynchronous, Some(true));
+    assert!(!options.noasync);
+
+    // Like Bazel, negations and expansions take no value, a boolean doesn't take the next
+    // argument, and clean takes no targets.
+    for args in [
+        &["--noexpunge=1"][..],
+        &["--expunge_async=true"],
+        &["--expunge=maybe"],
+        &["--expunge", "true"],
+        &["//:target"],
+    ] {
+        assert!(clean(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn shutdown_accepts_bazel_options() {
+    let limit = |args: &[&str]| {
+        let cli = Cli::try_parse_from(["razel", "shutdown"].iter().chain(args))?;
+        match cli.command {
+            Commands::Shutdown(shutdown) => {
+                Ok::<_, clap::Error>(shutdown.iff_heap_size_greater_than)
+            }
+            _ => unreachable!(),
+        }
+    };
+
+    assert_eq!(limit(&[]).unwrap(), 0);
+    assert_eq!(limit(&["--iff_heap_size_greater_than=100"]).unwrap(), 100);
+    // Like Bazel, the value may be the next argument, even if it starts with `-`.
+    assert_eq!(limit(&["--iff_heap_size_greater_than", "-1"]).unwrap(), -1);
+
+    for args in [
+        &["--iff_heap_size_greater_than=lots"][..],
+        &["--iff_heap_size_greater_than"],
+        &["now"],
+    ] {
+        assert!(limit(args).is_err(), "{args:?}");
     }
 }
 
@@ -611,6 +734,9 @@ async fn run() -> Result<(), RazelError> {
                 .await
                 .map_err(RazelError::from_query)
             }
+            Commands::Clean(_) => clean().await,
+            // Like Bazel when no server is running, there is nothing to stop.
+            Commands::Shutdown(_) => Ok(()),
         }
     };
 
@@ -646,6 +772,21 @@ async fn run() -> Result<(), RazelError> {
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// Implements `clean`. Razel doesn't write output files yet, so there is nothing to remove, but
+/// like Bazel, `clean` must run in a workspace.
+async fn clean() -> Result<(), RazelError> {
+    let working_directory = std::env::current_dir()
+        .map_err(|error| RazelError::LocalEnvironmentalError(error.into()))?;
+    match workspace::Workspace::find_root(&working_directory).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(RazelError::CommandLineError(anyhow::anyhow!(
+            "razel 'clean' must be invoked from within a workspace (below a directory having a \
+             MODULE.bazel or REPO.bazel file)"
+        ))),
+        Err(error) => Err(RazelError::LocalEnvironmentalError(error.into())),
     }
 }
 
