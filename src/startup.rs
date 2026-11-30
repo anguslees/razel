@@ -27,6 +27,7 @@ but they have no effect: razel has no server or JVM, and does not read rc files 
 output tree yet.";
 
 /// One of Bazel's startup options.
+#[derive(Debug)]
 struct StartupOption {
     name: &'static str,
     kind: Kind,
@@ -37,8 +38,10 @@ struct StartupOption {
     help: Option<&'static str>,
 }
 
+#[derive(Debug)]
 enum Kind {
-    /// A boolean, given as `--name` or `--noname`.
+    /// A boolean, given as `--name` or `--noname`. Bazel always negates a name with `no`, but
+    /// clap needs static names, so `boolean!` spells out the negation.
     Boolean { negation: &'static str },
     /// An option with a value, given as `--name=value` or `--name value`. The last one wins.
     Value,
@@ -134,13 +137,13 @@ pub struct StartupOptions {
 }
 
 /// A startup option on the command line.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct StartupArg {
-    name: &'static str,
+    option: &'static StartupOption,
     value: StartupValue,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 enum StartupValue {
     Boolean(bool),
     String(String),
@@ -185,22 +188,17 @@ impl StartupOptions {
     }
 
     fn boolean(&self, name: &str) -> Option<bool> {
-        self.options
-            .iter()
-            .rev()
-            .find_map(|option| match option.value {
-                StartupValue::Boolean(enabled) if option.name == name => Some(enabled),
-                _ => None,
-            })
+        self.options.iter().rev().find_map(|arg| match arg.value {
+            StartupValue::Boolean(enabled) if arg.option.name == name => Some(enabled),
+            _ => None,
+        })
     }
 
     fn strings<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.options
-            .iter()
-            .filter_map(move |option| match &option.value {
-                StartupValue::String(value) if option.name == name => Some(value.as_str()),
-                _ => None,
-            })
+        self.options.iter().filter_map(move |arg| match &arg.value {
+            StartupValue::String(value) if arg.option.name == name => Some(value.as_str()),
+            _ => None,
+        })
     }
 }
 
@@ -217,10 +215,10 @@ pub(crate) fn partition_unparsed(args: &[String]) -> (Vec<String>, Vec<String>) 
             break;
         }
         match Unparsed::new(arg) {
-            Some(Unparsed::Complete(option)) => startup.push(option.to_string()),
-            Some(Unparsed::NeedsValue(name)) => {
+            Some(Unparsed::Complete(arg)) => startup.push(arg.to_string()),
+            Some(Unparsed::NeedsValue(option)) => {
                 if let Some(value) = args.next() {
-                    startup.push(StartupArg::string(name, value.clone()).to_string());
+                    startup.push(StartupArg::string(option, value.clone()).to_string());
                 }
             }
             None => others.push(arg.clone()),
@@ -234,7 +232,7 @@ pub(crate) fn partition_unparsed(args: &[String]) -> (Vec<String>, Vec<String>) 
 enum Unparsed {
     Complete(StartupArg),
     /// An option whose value is the next argument.
-    NeedsValue(&'static str),
+    NeedsValue(&'static StartupOption),
 }
 
 impl Unparsed {
@@ -248,16 +246,16 @@ impl Unparsed {
             .iter()
             .find_map(|option| match (&option.kind, value) {
                 (Kind::Boolean { .. }, None) if name == option.name => {
-                    Some(Self::Complete(StartupArg::boolean(option.name, true)))
+                    Some(Self::Complete(StartupArg::boolean(option, true)))
                 }
                 (Kind::Boolean { negation }, None) if name == *negation => {
-                    Some(Self::Complete(StartupArg::boolean(option.name, false)))
+                    Some(Self::Complete(StartupArg::boolean(option, false)))
                 }
-                (Kind::Value | Kind::Values, Some(value)) if name == option.name => Some(
-                    Self::Complete(StartupArg::string(option.name, value.to_owned())),
-                ),
+                (Kind::Value | Kind::Values, Some(value)) if name == option.name => {
+                    Some(Self::Complete(StartupArg::string(option, value.to_owned())))
+                }
                 (Kind::Value | Kind::Values, None) if name == option.name => {
-                    Some(Self::NeedsValue(option.name))
+                    Some(Self::NeedsValue(option))
                 }
                 _ => None,
             })
@@ -265,16 +263,16 @@ impl Unparsed {
 }
 
 impl StartupArg {
-    fn boolean(name: &'static str, enabled: bool) -> Self {
+    fn boolean(option: &'static StartupOption, enabled: bool) -> Self {
         Self {
-            name,
+            option,
             value: StartupValue::Boolean(enabled),
         }
     }
 
-    fn string(name: &'static str, value: String) -> Self {
+    fn string(option: &'static StartupOption, value: String) -> Self {
         Self {
-            name,
+            option,
             value: StartupValue::String(value),
         }
     }
@@ -283,14 +281,23 @@ impl StartupArg {
 impl fmt::Display for StartupArg {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.value {
-            StartupValue::Boolean(true) => write!(formatter, "--{}", self.name),
-            StartupValue::Boolean(false) => write!(formatter, "--no{}", self.name),
-            StartupValue::String(value) => write!(formatter, "--{}={value}", self.name),
+            StartupValue::Boolean(enabled) => {
+                write!(formatter, "--{}", self.option.boolean_flag(*enabled))
+            }
+            StartupValue::String(value) => write!(formatter, "--{}={value}", self.option.name),
         }
     }
 }
 
 impl StartupOption {
+    /// The flag that sets a boolean option to `enabled`: its name or its negation.
+    fn boolean_flag(&self, enabled: bool) -> &'static str {
+        match self.kind {
+            Kind::Boolean { negation } if !enabled => negation,
+            _ => self.name,
+        }
+    }
+
     fn args(&self) -> Vec<Arg> {
         let arg = Arg::new(self.name)
             .long(self.name)
@@ -325,7 +332,7 @@ impl StartupOption {
     }
 
     /// The occurrences of this option on the command line, with their indices.
-    fn given(&self, matches: &ArgMatches) -> Vec<(usize, StartupArg)> {
+    fn given(&'static self, matches: &ArgMatches) -> Vec<(usize, StartupArg)> {
         let given_flag = |id: &str| {
             matches
                 .index_of(id)
@@ -335,7 +342,7 @@ impl StartupOption {
             Kind::Boolean { negation } => [(self.name, true), (negation, false)]
                 .into_iter()
                 .filter_map(|(id, enabled)| {
-                    given_flag(id).map(|index| (index, StartupArg::boolean(self.name, enabled)))
+                    given_flag(id).map(|index| (index, StartupArg::boolean(self, enabled)))
                 })
                 .collect(),
             Kind::Value | Kind::Values => matches
@@ -343,7 +350,7 @@ impl StartupOption {
                 .into_iter()
                 .flatten()
                 .zip(matches.indices_of(self.name).into_iter().flatten())
-                .map(|(value, index)| (index, StartupArg::string(self.name, value.clone())))
+                .map(|(value, index)| (index, StartupArg::string(self, value.clone())))
                 .collect(),
         }
     }
