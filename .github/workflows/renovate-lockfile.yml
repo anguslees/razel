@@ -1,0 +1,109 @@
+name: Renovate Lockfile
+
+# The Mend-hosted Renovate app can't run `bazel mod deps`, so its PRs leave
+# MODULE.bazel.lock stale and fail the Bazel CI job. This workflow refreshes
+# the lockfile on Renovate's branches and pushes it back as a new commit.
+#
+# The push uses a GitHub App token because pushes made with GITHUB_TOKEN don't
+# start CI on the new commit. The App needs Contents: read & write on this
+# repository. Its client ID goes in the LOCKFILE_APP_CLIENT_ID variable and its
+# private key in the LOCKFILE_APP_PRIVATE_KEY secret.
+#
+# Commits are authored as github-actions[bot], which renovate.json lists in
+# gitIgnoredAuthors, so Renovate keeps rebasing and updating the branch.
+
+on:
+  push:
+    branches: [ 'renovate/**' ]
+    # Inputs to MODULE.bazel.lock: rules_rs records crate facts from Cargo.lock
+    # in it. MODULE.bazel.lock is listed too, so this runs again when a
+    # Renovate rebase drops the lockfile commit.
+    paths:
+      - .bazelversion
+      - Cargo.lock
+      - Cargo.toml
+      - MODULE.bazel
+      - MODULE.bazel.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update_lockfile:
+    name: Update MODULE.bazel.lock
+    # Only process Renovate's pushes. This also skips the App's own push below.
+    if: github.actor == 'renovate[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Bazel runs repository rules from third-party modules, so don't
+          # leave credentials in the git config. The push supplies its own.
+          persist-credentials: false
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-cache: true
+          # Restore the repository cache shared with Rust CI, but don't save
+          # caches from short-lived Renovate branches.
+          repository-cache: true
+          cache-save: false
+          bazelrc: |
+            common --color=yes
+
+      - name: Update MODULE.bazel.lock
+        id: update
+        run: |
+          bazel mod deps --lockfile_mode=update
+          # Stop the server before an App token exists.
+          bazel shutdown
+          if git diff --quiet -- MODULE.bazel.lock; then
+            echo "MODULE.bazel.lock is up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff --stat -- MODULE.bazel.lock
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate GitHub App token
+        id: app_token
+        if: steps.update.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.LOCKFILE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.LOCKFILE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Push MODULE.bazel.lock
+        if: steps.update.outputs.changed == 'true'
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --message 'Update MODULE.bazel.lock' -- MODULE.bazel.lock
+          remote="https://x-access-token:${TOKEN}@github.com/${REPOSITORY}.git"
+          # Only update the branch if it is still at the commit checked out
+          # above. If Renovate has pushed since, the run for that push takes
+          # over, and if the branch is gone, it must not be recreated.
+          if ! git push --force-with-lease="refs/heads/${BRANCH}:${GITHUB_SHA}" \
+              "$remote" "HEAD:refs/heads/${BRANCH}"; then
+            # A failed lookup fails the step, so only a branch that has
+            # really moved or been deleted is skipped.
+            head="$(git ls-remote "$remote" "refs/heads/${BRANCH}")"
+            head="${head%%[[:space:]]*}"
+            if [ "$head" != "$GITHUB_SHA" ]; then
+              echo "::notice::${BRANCH} moved from ${GITHUB_SHA} to ${head:-nowhere}; skipping push."
+              exit 0
+            fi
+            exit 1
+          fi
