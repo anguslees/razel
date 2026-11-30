@@ -52,9 +52,14 @@ jobs:
           disk-cache: ${{ github.workflow }}
           # Share repository cache between workflows.
           repository-cache: true
+          # Written to ~/.bazelrc, which Bazel reads after the workspace
+          # .bazelrc, so these flags override the workspace defaults.
           bazelrc: |
             common --color=yes
             common --announce_rc
+            # Fail if MODULE.bazel.lock is out of date, rather than
+            # silently updating it as the workspace .bazelrc does.
+            common --lockfile_mode=error
 
       - name: Bazel Test
         # Note: test //... also builds everything
