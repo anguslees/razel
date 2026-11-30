@@ -16,6 +16,7 @@ mod query;
 mod query_syntax;
 mod shared_error;
 mod starlark;
+mod startup;
 pub mod stream_tee;
 mod workspace;
 
@@ -24,9 +25,14 @@ mod workspace;
 #[command(args_override_self = true)]
 #[command(propagate_version = true)]
 #[command(rename_all = "snake_case")]
+#[command(after_help = startup::AFTER_HELP)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+
+    /// Bazel's startup options, which come before the command.
+    #[command(flatten)]
+    pub startup: startup::StartupOptions,
 
     /// Whether to ignore dev dependencies
     #[arg(
@@ -507,6 +513,20 @@ async fn run() -> Result<(), RazelError> {
         }
     };
     let cli = Cli::from_arg_matches(&matches).map_err(RazelError::Cli)?;
+    // Like Bazel's client, check the rc files before the command starts.
+    let rc_files = cli
+        .startup
+        .rc_files()
+        .await
+        .map_err(RazelError::CommandLineError)?;
+    if !cli.startup.quiet() {
+        for rc_file in rc_files {
+            eprintln!(
+                "WARNING: Ignoring rc file '{}': razel does not read rc files yet.",
+                rc_file.display()
+            );
+        }
+    }
     let shutdown_signal = ShutdownSignal::new()
         .map_err(anyhow::Error::from)
         .map_err(RazelError::LocalEnvironmentalError)?;

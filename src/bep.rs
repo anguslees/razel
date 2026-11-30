@@ -3,7 +3,7 @@ use crate::{BazelExitCode, Cli, Commands};
 use anyhow::{Context, Result};
 use bytes::BytesMut;
 use clap::parser::ValueSource;
-use clap::{ArgMatches, ValueEnum};
+use clap::{Arg, ArgMatches, CommandFactory, ValueEnum};
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, SerializeOptions};
 use std::fs::File;
@@ -47,6 +47,7 @@ struct Invocation {
     host: String,
     patterns: Vec<String>,
     start_time: Timestamp,
+    startup_options: Vec<String>,
     user: String,
     uuid: String,
     working_directory: String,
@@ -122,12 +123,12 @@ impl BepHandle {
 }
 
 pub(crate) async fn report_command_line_error(args: &[String]) -> Result<()> {
-    let paths = OutputPaths::from_args(args);
+    let (command_line, paths) = UnparsedCommandLine::new(args);
     if paths.is_empty() {
         return Ok(());
     }
 
-    let invocation = Invocation::for_command_line_error(args).await?;
+    let invocation = Invocation::for_command_line_error(args, command_line).await?;
     let writer = Writer::new(paths)?;
     let mut state = State::new(invocation, writer);
     let events = [
@@ -247,6 +248,7 @@ impl Invocation {
             host: hostname(),
             patterns,
             start_time: timestamp_now(),
+            startup_options: cli.startup.canonical(),
             user: username(),
             uuid: Uuid::new_v4().to_string(),
             working_directory: working_directory.display().to_string(),
@@ -254,7 +256,10 @@ impl Invocation {
         })
     }
 
-    async fn for_command_line_error(args: &[String]) -> Result<Self> {
+    async fn for_command_line_error(
+        args: &[String],
+        command_line: UnparsedCommandLine,
+    ) -> Result<Self> {
         // Full Clap parsing failed, so this fallback can only recover basic BEP metadata.
         let working_directory =
             std::env::current_dir().context("failed to determine the working directory for BEP")?;
@@ -262,23 +267,14 @@ impl Invocation {
             .await
             .context("failed to find the workspace directory for BEP")?
             .unwrap_or_else(|| working_directory.clone());
-        let command = args
-            .iter()
-            .find(|arg| {
-                matches!(
-                    arg.as_str(),
-                    "version" | "build" | "test" | "run" | "query" | "cquery"
-                )
-            })
-            .cloned()
-            .unwrap_or_default();
         Ok(Self {
             args: args.to_vec(),
-            command,
-            explicit_options: explicit_options_for_parse_error(args),
+            command: command_line.command,
+            explicit_options: command_line.explicit_options,
             host: hostname(),
             patterns: Vec::new(),
             start_time: timestamp_now(),
+            startup_options: command_line.startup_options,
             user: username(),
             uuid: Uuid::new_v4().to_string(),
             working_directory: working_directory.display().to_string(),
@@ -296,50 +292,141 @@ impl OutputPaths {
         }
     }
 
-    fn from_args(args: &[String]) -> Self {
-        // This intentionally limited parser is only for reporting Clap failures. Do not use it
-        // once standard command-line parsing has succeeded.
-        let mut paths = Self::default();
-        let mut index = 0;
-        while let Some(arg) = args.get(index) {
-            if arg == "--" {
-                break;
-            }
-            let (path, exact_flag) = if arg.starts_with("--build_event_binary_file=") {
-                (&mut paths.binary, false)
-            } else if arg.starts_with("--build_event_json_file=") {
-                (&mut paths.json, false)
-            } else if arg.starts_with("--build_event_text_file=") {
-                (&mut paths.text, false)
-            } else if arg == "--build_event_binary_file" {
-                (&mut paths.binary, true)
-            } else if arg == "--build_event_json_file" {
-                (&mut paths.json, true)
-            } else if arg == "--build_event_text_file" {
-                (&mut paths.text, true)
-            } else {
-                index += 1;
-                continue;
-            };
-
-            if exact_flag {
-                if let Some(value) = args.get(index + 1).filter(|value| !value.starts_with('-')) {
-                    *path = Some(value.into());
-                    index += 1;
-                }
-            } else if let Some(value) = arg.split_once('=').map(|(_, value)| value)
-                && !value.is_empty()
-            {
-                *path = Some(value.into());
-            }
-            index += 1;
+    /// The path for an option, if it is a BEP output option.
+    fn path_mut(&mut self, option: &Arg) -> Option<&mut Option<PathBuf>> {
+        match option.get_id().as_str() {
+            "build_event_binary_file" => Some(&mut self.binary),
+            "build_event_json_file" => Some(&mut self.json),
+            "build_event_text_file" => Some(&mut self.text),
+            _ => None,
         }
-        paths
     }
 
     fn is_empty(&self) -> bool {
         self.binary.is_none() && self.json.is_none() && self.text.is_none()
     }
+}
+
+/// A command line that Clap rejected, read as far as possible to report the failure.
+///
+/// The arguments are read with the definitions of the parser that rejected them, so each value is
+/// where the parser takes it from. For example, in `--host_jvm_args --build_event_json_file=x`,
+/// the second argument is a JVM argument rather than a BEP output. Unlike the parser, this keeps
+/// going after an unknown option. Do not use it once standard command-line parsing has succeeded.
+#[derive(Default)]
+struct UnparsedCommandLine {
+    /// The command, if it is known.
+    command: String,
+    /// The startup options, before the command, in canonical form.
+    startup_options: Vec<String>,
+    /// The other options, with full names and `=` values if they are known.
+    explicit_options: Vec<String>,
+}
+
+impl UnparsedCommandLine {
+    /// Reads the command line, and the BEP outputs that it asks for.
+    fn new(args: &[String]) -> (Self, OutputPaths) {
+        let mut cli = Cli::command();
+        // Gives each subcommand the global options, and each option its number of values.
+        cli.build();
+
+        let mut command_line = Self::default();
+        let mut paths = OutputPaths::default();
+        // Before the command come startup options and razel's global options.
+        let mut options = cli.get_arguments().collect::<Vec<_>>();
+        let mut after_command = false;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            // The remaining arguments are not options.
+            if arg == "--" {
+                break;
+            }
+            let Some((option, value)) = find_option(&options, arg) else {
+                if arg.starts_with('-') {
+                    // Unknown options, and options in a form Bazel rejects, are reported as given.
+                    command_line.explicit_options.push(arg.clone());
+                } else if !after_command {
+                    after_command = true;
+                    // An unknown command only has razel's global options.
+                    options = match cli.find_subcommand(arg) {
+                        Some(command) => {
+                            command_line.command = command.get_name().to_owned();
+                            command.get_arguments().collect()
+                        }
+                        None => cli
+                            .get_arguments()
+                            .filter(|option| option.is_global_set())
+                            .collect(),
+                    };
+                }
+                continue;
+            };
+            let value = match value {
+                None if takes_next_value(option, args.as_slice().first()) => {
+                    args.next().map(String::as_str)
+                }
+                value => value,
+            };
+
+            if let Some(path) = paths.path_mut(option)
+                && let Some(value) = value.filter(|value| !value.is_empty())
+            {
+                *path = Some(value.into());
+            }
+            let name = match (option.get_long(), option.get_short()) {
+                (Some(long), _) => format!("--{long}"),
+                (None, Some(short)) => format!("-{short}"),
+                (None, None) => arg.clone(),
+            };
+            let canonical = match value {
+                Some(value) => format!("{name}={value}"),
+                None => name,
+            };
+            if after_command || option.is_global_set() {
+                command_line.explicit_options.push(canonical);
+            } else {
+                command_line.startup_options.push(canonical);
+            }
+        }
+        (command_line, paths)
+    }
+}
+
+/// Finds the option that an argument gives, with the value in the same argument.
+fn find_option<'option, 'arg>(
+    options: &[&'option Arg],
+    arg: &'arg str,
+) -> Option<(&'option Arg, Option<&'arg str>)> {
+    if let Some(flag) = arg.strip_prefix("--") {
+        let (name, value) = flag
+            .split_once('=')
+            .map_or((flag, None), |(name, value)| (name, Some(value)));
+        let option = options
+            .iter()
+            .copied()
+            .find(|option| option.get_long() == Some(name))?;
+        return (value.is_none() || option.get_action().takes_values()).then_some((option, value));
+    }
+
+    // Like Bazel, a short option is the single character alone, as in `-c opt`.
+    let mut chars = arg.strip_prefix('-')?.chars();
+    let (Some(short), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    let option = options
+        .iter()
+        .copied()
+        .find(|option| option.get_short() == Some(short))?;
+    Some((option, None))
+}
+
+/// Whether an option without a value in its argument takes the next argument, as Clap does.
+fn takes_next_value(option: &Arg, next: Option<&String>) -> bool {
+    option
+        .get_num_args()
+        .is_some_and(|values| values.min_values() > 0)
+        && !option.is_require_equals_set()
+        && next.is_some_and(|next| !next.starts_with('-') || option.is_allow_hyphen_values_set())
 }
 
 impl State {
@@ -422,8 +509,9 @@ impl State {
             last_message: false,
             payload: Some(proto::build_event::Payload::OptionsParsed(
                 proto::OptionsParsed {
-                    startup_options: Vec::new(),
-                    explicit_startup_options: Vec::new(),
+                    // Razel doesn't read rc files yet, so every startup option is explicit.
+                    startup_options: self.invocation.startup_options.clone(),
+                    explicit_startup_options: self.invocation.startup_options.clone(),
                     cmd_line: self.invocation.explicit_options.clone(),
                     explicit_cmd_line: self.invocation.explicit_options.clone(),
                     invocation_policy: None,
@@ -772,48 +860,6 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
     options
 }
 
-fn explicit_options_for_parse_error(args: &[String]) -> Vec<String> {
-    // Full Clap parsing failed. Keep this scanner private to that fallback rather than treating it
-    // as a second command-line parser.
-    const FLAGS_WITH_VALUES: &[&str] = &[
-        "--build_event_binary_file",
-        "--build_event_json_file",
-        "--build_event_text_file",
-        "--output",
-        "--order_output",
-        "--query_file",
-        "--cpu",
-        "--host_cpu",
-        "--compilation_mode",
-        "--host_compilation_mode",
-        "--define",
-        "--platforms",
-    ];
-
-    let mut options = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let name = if arg == "-c" {
-            "--compilation_mode"
-        } else {
-            arg.as_str()
-        };
-        if !arg.contains('=') && FLAGS_WITH_VALUES.contains(&name) {
-            if let Some(value) = args.next() {
-                options.push(format!("{name}={value}"));
-            } else {
-                options.push(name.to_owned());
-            }
-        } else {
-            options.push(arg.clone());
-        }
-    }
-    options
-}
-
 // These helpers emit ordinary tracing events; BepLayer is only one possible subscriber.
 pub(crate) fn started() {
     tracing::info!(target: TRACE_TARGET, bep_event = "started");
@@ -859,6 +905,7 @@ mod tests {
             host: String::new(),
             patterns: vec!["//:target".to_owned()],
             start_time: timestamp_now(),
+            startup_options: Vec::new(),
             user: String::new(),
             uuid: String::new(),
             working_directory: String::new(),
@@ -962,9 +1009,13 @@ mod tests {
         assert!(parsed_explicit_options(&["query", "//:target"]).is_empty());
     }
 
+    fn unparsed(args: &[&str]) -> (UnparsedCommandLine, OutputPaths) {
+        UnparsedCommandLine::new(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    }
+
     #[test]
     fn parse_error_fallback_keeps_values_of_shared_build_flags() {
-        let args = [
+        let (command_line, paths) = unparsed(&[
             "cquery",
             "-c",
             "dbg",
@@ -973,17 +1024,104 @@ mod tests {
             "--query_file",
             "q.txt",
             "--unknown",
+            // Like Bazel, a short option doesn't include its value.
+            "-copt",
+            "-c=opt",
             "//:target",
-        ]
-        .map(str::to_owned);
+        ]);
+        assert_eq!(command_line.command, "cquery");
+        assert!(command_line.startup_options.is_empty());
         assert_eq!(
-            explicit_options_for_parse_error(&args),
+            command_line.explicit_options,
             [
                 "--compilation_mode=dbg",
                 "--define=a=1",
                 "--query_file=q.txt",
-                "--unknown"
+                "--unknown",
+                "-copt",
+                "-c=opt",
             ]
         );
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn parse_error_fallback_takes_values_like_clap() {
+        // A JVM argument that looks like a BEP option is not a BEP output.
+        let (command_line, paths) = unparsed(&[
+            "--host_jvm_args",
+            "--build_event_json_file=existing.txt",
+            "query",
+        ]);
+        assert_eq!(command_line.command, "query");
+        assert_eq!(
+            command_line.startup_options,
+            ["--host_jvm_args=--build_event_json_file=existing.txt"]
+        );
+        assert!(command_line.explicit_options.is_empty());
+        assert!(paths.is_empty());
+
+        // The value of a global option is not the command.
+        let (command_line, paths) = unparsed(&[
+            "--build_event_json_file",
+            "events.json",
+            "--host_jvm_args",
+            "query",
+            "version",
+            "--unknown",
+        ]);
+        assert_eq!(command_line.command, "version");
+        assert_eq!(command_line.startup_options, ["--host_jvm_args=query"]);
+        assert_eq!(
+            command_line.explicit_options,
+            ["--build_event_json_file=events.json", "--unknown"]
+        );
+        assert_eq!(paths.json.as_deref(), Some(Path::new("events.json")));
+    }
+
+    #[test]
+    fn parse_error_fallback_finds_startup_options_before_the_command() {
+        let (command_line, paths) = unparsed(&[
+            "--nohome_rc",
+            "--bazelrc",
+            "/tmp/bazelrc",
+            "--build_event_json_file=events.json",
+            "--batch=1",
+            "query",
+            "--batch",
+            "--build_event_text_file",
+            "events.txt",
+            "--",
+            "--build_event_binary_file=events.bin",
+        ]);
+        assert_eq!(command_line.command, "query");
+        assert_eq!(
+            command_line.startup_options,
+            ["--nohome_rc", "--bazelrc=/tmp/bazelrc"]
+        );
+        // `--batch` takes no value, and isn't an option of the command.
+        assert_eq!(
+            command_line.explicit_options,
+            [
+                "--build_event_json_file=events.json",
+                "--batch=1",
+                "--batch",
+                "--build_event_text_file=events.txt",
+            ]
+        );
+        assert_eq!(paths.json.as_deref(), Some(Path::new("events.json")));
+        assert_eq!(paths.text.as_deref(), Some(Path::new("events.txt")));
+        assert!(paths.binary.is_none());
+
+        // An unknown command only has razel's global options.
+        let (command_line, paths) =
+            unparsed(&["bogus", "--nohome_rc", "--build_event_json_file=x"]);
+        assert_eq!(command_line.command, "");
+        assert!(command_line.startup_options.is_empty());
+        assert_eq!(
+            command_line.explicit_options,
+            ["--nohome_rc", "--build_event_json_file=x"]
+        );
+        assert_eq!(paths.json.as_deref(), Some(Path::new("x")));
     }
 }
