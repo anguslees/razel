@@ -26,6 +26,5 @@ TOKIO_CONSOLE_BIND=127.0.0.1:6669 razel query //...
 tokio-console http://127.0.0.1:6669
 ```
 
-Port 0 serves the console on a free port, which razel prints.
 The other `TOKIO_CONSOLE_*` variables of [console-subscriber](https://docs.rs/console-subscriber/0.5/console_subscriber/struct.Builder.html#method.with_default_env) configure the console further.
-If razel can't serve the console, for example because another command is serving it on the same address, razel warns and runs without it.
+Give concurrent commands different addresses: if the address is in use, the console's thread panics with `AddrInUse`, although the command still runs.

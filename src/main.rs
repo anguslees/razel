@@ -11,7 +11,6 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod bazel;
 mod bep;
-mod console;
 mod cquery;
 mod query;
 mod query_syntax;
@@ -538,8 +537,14 @@ async fn run() -> Result<(), RazelError> {
 
     fastrace::set_reporter(ConsoleReporter, fastrace::collector::Config::default());
 
+    // Concurrent razel commands can't share the tokio console's address, so the console is off
+    // unless TOKIO_CONSOLE_BIND gives one. console-subscriber would panic on an empty one.
+    let console_layer = std::env::var_os("TOKIO_CONSOLE_BIND")
+        .is_some_and(|bind| !bind.is_empty())
+        .then(console_subscriber::spawn);
+
     tracing_subscriber::registry()
-        .with(console::layer(cli.startup.quiet()))
+        .with(console_layer)
         .with(IndicatifLayer::new())
         .with(bep_layer)
         .init();

@@ -13,7 +13,6 @@ tokio = { version = "1", features = [
     "signal",
     "tracing",
     "io-std",
-    "net",
 ] }
 tonic = { version = "0.14", features = ["zstd", "tls-native-roots"] }
 fastrace = { version = "0.7", features = ["enable"] }
