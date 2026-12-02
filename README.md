@@ -14,3 +14,17 @@ Razel (pronounced "razzle") is a new build tool that aims to be a drop-in replac
 ## Status
 
 This project is in its very early stages of development.
+
+## Debugging
+
+Razel can serve [tokio-console](https://github.com/tokio-rs/console), which shows its async tasks as they run.
+The console is off by default, because concurrent razel commands can't all serve it on the same port.
+To turn it on, set `TOKIO_CONSOLE_BIND` to the `HOST:PORT` address to serve it on, then connect `tokio-console` to that address:
+
+```sh
+TOKIO_CONSOLE_BIND=127.0.0.1:6669 razel query //...
+tokio-console http://127.0.0.1:6669
+```
+
+The other `TOKIO_CONSOLE_*` variables of [console-subscriber](https://docs.rs/console-subscriber/0.5/console_subscriber/struct.Builder.html#method.with_default_env) configure the console further.
+Give concurrent commands different addresses: if the address is in use, the console's thread panics with `AddrInUse`, although the command still runs.

@@ -660,7 +660,11 @@ async fn run() -> Result<(), RazelError> {
 
     fastrace::set_reporter(ConsoleReporter, fastrace::collector::Config::default());
 
-    let console_layer = console_subscriber::spawn();
+    // Concurrent razel commands can't share the tokio console's address, so the console is off
+    // unless TOKIO_CONSOLE_BIND gives one. console-subscriber would panic on an empty one.
+    let console_layer = std::env::var_os("TOKIO_CONSOLE_BIND")
+        .is_some_and(|bind| !bind.is_empty())
+        .then(console_subscriber::spawn);
 
     tracing_subscriber::registry()
         .with(console_layer)

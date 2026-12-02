@@ -162,3 +162,109 @@ fn clean_runs_in_a_workspace() {
             .stdout(predicate::str::is_empty());
     }
 }
+
+/// The tokio console, which razel serves only when `TOKIO_CONSOLE_BIND` asks for it.
+mod console {
+    use super::*;
+
+    const BIND_VAR: &str = "TOKIO_CONSOLE_BIND";
+
+    #[test]
+    fn empty_tokio_console_bind_leaves_console_off() {
+        // console-subscriber would panic on an empty address.
+        Command::new(assert_cmd::cargo::cargo_bin!("razel"))
+            .env(BIND_VAR, "")
+            .arg("version")
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+    }
+
+    /// Commands that run until the test lets them finish, so that the console has time to start.
+    /// They read the query from `/dev/stdin`.
+    #[cfg(unix)]
+    mod waiting {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Child, Stdio};
+        use std::time::{Duration, Instant};
+
+        /// Starts a razel command that runs until its stdin closes, with `TOKIO_CONSOLE_BIND`
+        /// set to `bind` if given.
+        fn start(temp: &TempDir, bind: Option<&str>) -> Child {
+            let binary = std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("razel")).unwrap();
+            let mut command = std::process::Command::new(binary);
+            command
+                .current_dir(temp.path())
+                .args(["query", "--query_file=/dev/stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            match bind {
+                Some(bind) => command.env(BIND_VAR, bind),
+                None => command.env_remove(BIND_VAR),
+            };
+            command.spawn().unwrap()
+        }
+
+        /// Closes the command's stdin, and returns its stderr once it exits.
+        fn finish(razel: Child) -> String {
+            let output = razel.wait_with_output().unwrap();
+            String::from_utf8(output.stderr).unwrap()
+        }
+
+        #[test]
+        fn console_is_off_by_default() {
+            // Hold the console's default port, as a concurrent razel serving the console would.
+            // If something else holds it already, it's held all the same.
+            let _held = TcpListener::bind("127.0.0.1:6669");
+            let temp = TempDir::new().unwrap();
+            let razel = start(&temp, None);
+            // When the console was always on, razel had failed to serve it, and panicked, by now.
+            std::thread::sleep(Duration::from_millis(500));
+
+            let stderr = finish(razel);
+            assert!(!stderr.contains("panicked"), "{stderr}");
+            assert!(!stderr.contains("console"), "{stderr}");
+        }
+
+        #[test]
+        fn console_serves_on_tokio_console_bind() {
+            // A free port, for razel to listen on once this listener closes.
+            let addr = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let temp = TempDir::new().unwrap();
+            let razel = start(&temp, Some(&addr.to_string()));
+
+            // The console starts listening on its own thread.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut connection = loop {
+                match TcpStream::connect(addr) {
+                    Ok(connection) => break connection,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => panic!("the console isn't listening on {addr}: {error}"),
+                }
+            };
+
+            // The console's gRPC server starts an HTTP/2 connection with a SETTINGS frame.
+            connection
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            connection
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .unwrap();
+            let mut frame_header = [0; 9];
+            connection.read_exact(&mut frame_header).unwrap();
+            assert_eq!(frame_header[3], 0x4, "frame type of {frame_header:?}");
+            drop(connection);
+
+            let stderr = finish(razel);
+            assert!(!stderr.contains("panicked"), "{stderr}");
+        }
+    }
+}
