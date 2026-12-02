@@ -239,6 +239,8 @@ impl Invocation {
             Commands::Run { target, .. } => ("run", vec![target.clone()]),
             Commands::Query(_) => ("query", Vec::new()),
             Commands::Cquery(_) => ("cquery", Vec::new()),
+            Commands::Clean(_) => ("clean", Vec::new()),
+            Commands::Shutdown(_) => ("shutdown", Vec::new()),
         };
 
         Ok(Self {
@@ -780,6 +782,8 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
         Commands::Run { options, .. } => ("run", None, Some(options)),
         Commands::Query(query) => ("query", Some(&query.query), None),
         Commands::Cquery(cquery) => ("cquery", Some(&cquery.query), Some(&cquery.build)),
+        Commands::Clean(_) => ("clean", None, None),
+        Commands::Shutdown(_) => ("shutdown", None, None),
     };
     let Some(matches) = matches.subcommand_matches(subcommand) else {
         return options;
@@ -804,6 +808,32 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
         options.push(format!(
             "--order_output={}",
             query.order_output.to_possible_value().unwrap().get_name()
+        ));
+    }
+    if let Commands::Clean(clean) = &cli.command {
+        for (id, negation, value) in [
+            ("expunge", "noexpunge", clean.expunge),
+            ("async", "noasync", clean.asynchronous),
+        ] {
+            // At most one of an option and its negation is set, because each overrides the other.
+            if explicit(id)
+                && let Some(enabled) = value
+            {
+                options.push(format!("--{}", if enabled { id } else { negation }));
+            } else if explicit(negation) {
+                options.push(format!("--{negation}"));
+            }
+        }
+        if explicit("expunge_async") {
+            options.push("--expunge_async".to_owned());
+        }
+    }
+    if let Commands::Shutdown(shutdown) = &cli.command
+        && explicit("iff_heap_size_greater_than")
+    {
+        options.push(format!(
+            "--iff_heap_size_greater_than={}",
+            shutdown.iff_heap_size_greater_than
         ));
     }
     if let Some(build) = build {
@@ -1007,6 +1037,32 @@ mod tests {
             ["--order_output=no"]
         );
         assert!(parsed_explicit_options(&["query", "//:target"]).is_empty());
+    }
+
+    #[test]
+    fn explicit_options_report_clean_and_shutdown_flags() {
+        assert!(parsed_explicit_options(&["clean"]).is_empty());
+        // Booleans are canonical, and the last of a boolean and its negation wins.
+        assert_eq!(
+            parsed_explicit_options(&[
+                "clean",
+                "--expunge_async",
+                "--async=no",
+                "--expunge",
+                "--noexpunge",
+            ]),
+            ["--noexpunge", "--noasync", "--expunge_async"]
+        );
+        assert_eq!(
+            parsed_explicit_options(&["clean", "--noexpunge", "--expunge=yes", "--noasync"]),
+            ["--expunge", "--noasync"]
+        );
+
+        assert!(parsed_explicit_options(&["shutdown"]).is_empty());
+        assert_eq!(
+            parsed_explicit_options(&["shutdown", "--iff_heap_size_greater_than", "100"]),
+            ["--iff_heap_size_greater_than=100"]
+        );
     }
 
     fn unparsed(args: &[&str]) -> (UnparsedCommandLine, OutputPaths) {

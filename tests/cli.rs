@@ -105,6 +105,64 @@ fn unreadable_rc_file_is_command_line_error() {
         .stderr(predicate::str::contains("rc file").not());
 }
 
+#[test]
+fn shutdown_succeeds_without_a_server() {
+    let temp = TempDir::new().unwrap();
+    let binary = std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("razel")).unwrap();
+
+    // As in the teardown of Bazel's integration tests. Like Bazel's shutdown, it runs outside
+    // a workspace too.
+    Command::new(&binary)
+        .current_dir(temp.path())
+        .args(["--nohome_rc", "--nosystem_rc", "shutdown"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+
+    Command::new(&binary)
+        .current_dir(temp.path())
+        .args(["shutdown", "--iff_heap_size_greater_than=100"])
+        .assert()
+        .success();
+
+    Command::new(&binary)
+        .args(["shutdown", "now"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn clean_runs_in_a_workspace() {
+    let temp = TempDir::new().unwrap();
+    let binary = std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("razel")).unwrap();
+
+    // Like Bazel's clean, it fails outside a workspace.
+    Command::new(&binary)
+        .current_dir(temp.path())
+        .arg("clean")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "razel 'clean' must be invoked from within a workspace",
+        ));
+
+    std::fs::write(temp.path().join("MODULE.bazel"), "").unwrap();
+    let package = temp.path().join("package");
+    std::fs::create_dir(&package).unwrap();
+    for args in [
+        &["clean"][..],
+        &["clean", "--expunge"],
+        &["clean", "--expunge_async"],
+    ] {
+        Command::new(&binary)
+            .current_dir(&package)
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty());
+    }
+}
+
 /// The tokio console, which razel serves only when `TOKIO_CONSOLE_BIND` asks for it.
 mod console {
     use super::*;
