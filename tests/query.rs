@@ -406,6 +406,82 @@ fn deps_query_preserves_results_before_a_late_package_error() {
 }
 
 #[test]
+fn somepath_query_prints_a_shortest_path_in_dependency_order() {
+    // Each expected output is Bazel 9.3.3's.
+    let query = |args: &[&str]| fixture_command("somepath").arg("query").args(args).assert();
+
+    // Like Bazel, a top-level somepath() prints its path from start to end, whatever the order.
+    for order in ["--order_output=auto", "--order_output=no"] {
+        query(&[order, "somepath(//:b, //:c)"])
+            .success()
+            .stdout("//:b\n//:d\n//:cycle\n//:c\n");
+    }
+    query(&["--output=label_kind", "somepath(//:b, //:e.txt)"])
+        .success()
+        .stdout(concat!(
+            "filegroup rule //:b\n",
+            "filegroup rule //:d\n",
+            "filegroup rule //:cycle\n",
+            "filegroup rule //:c\n",
+            "source file //:e.txt\n",
+        ));
+    // Elsewhere, its results are in label order like any others'.
+    query(&["somepath(//:b, //:c) + //:unrelated"])
+        .success()
+        .stdout("//:b\n//:c\n//:cycle\n//:d\n//:unrelated\n");
+    query(&["let path = somepath(//:b, //:c) in $path"])
+        .success()
+        .stdout("//:b\n//:c\n//:cycle\n//:d\n");
+
+    for (expression, path) in [
+        ("somepath(//:a, //:d)", "//:a\n//:b\n//:d\n"),
+        (
+            "somepath(//:a + //:unrelated, //:d.txt)",
+            "//:a\n//:b\n//:d\n//:d.txt\n",
+        ),
+        // Like upstream Bazel's test_query_sees_aspect_hints_deps_on_starlark_rule.
+        ("somepath(//:foo, //:hint)", "//:foo\n//:bar\n//:hint\n"),
+        // A start that is also an end is a path by itself.
+        ("somepath(//:a, //:a)", "//:a\n"),
+        ("somepath(somepath(//:b, //:c), //:d)", "//:d\n"),
+        // With no path, the result is empty.
+        ("somepath(//:d, //:a)", ""),
+        ("somepath(//:a, //:unrelated)", ""),
+    ] {
+        query(&[expression]).success().stdout(path);
+    }
+}
+
+#[test]
+fn somepath_query_fails_for_bad_arguments() {
+    let query = |expression: &str| {
+        fixture_command("somepath")
+            .args(["query", expression])
+            .assert()
+    };
+    // Either argument's errors fail the query, even if a path doesn't need it.
+    for expression in [
+        "somepath(//:a, //:missing)",
+        "somepath(//:missing, //:a)",
+        "somepath(//:a + //:missing, //:a)",
+        "somepath(//:a, //:a + //:missing)",
+    ] {
+        query(expression)
+            .code(7)
+            .stdout("")
+            .stderr(predicate::str::contains(
+                "no such target '//:missing': target 'missing' not declared in package ''",
+            ));
+    }
+    for expression in ["somepath(//:a)", "somepath(//:a, //:b, //:c)"] {
+        query(expression)
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("somepath() expects two arguments"));
+    }
+}
+
+#[test]
 fn invalid_rule_definitions_and_missing_mandatory_attrs_fail_loading() {
     fixture_command("invalid_noncallable")
         .args(["query", "//:all"])

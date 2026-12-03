@@ -7,7 +7,7 @@ use crate::workspace::{ExpandedTarget, ExpandedTargetKind, Workspace};
 use clap::ValueEnum;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -149,6 +149,7 @@ impl<'a> Expr<'a> {
                 }
             }
             Expr::Function("deps", args) => eval_deps(args, ctx, order),
+            Expr::Function("somepath", args) => eval_somepath(args, ctx, order),
             Expr::Function(name, _args) => {
                 let error = format!("Function {name} is not supported by query");
                 stream::once(async move { Err(error) }).boxed()
@@ -310,6 +311,128 @@ where
             }
             level = stream::iter(next.into_iter().map(Ok)).boxed();
             depth += 1;
+        }
+    }
+    .boxed()
+}
+
+/// Evaluates `somepath(from, to)`: the targets on some path from a target of `from` to one of
+/// `to`, or none if there is no such path.
+fn eval_somepath<'a>(
+    args: &[chumsky::span::Spanned<Expr<'a>>],
+    ctx: &QueryContext<'a>,
+    order: Order,
+) -> QueryStream<'a> {
+    let [from, to] = args else {
+        return stream::once(async { Err("somepath() expects two arguments".to_owned()) }).boxed();
+    };
+    let from = from.inner.eval(ctx, Order::Any);
+    let to = to.inner.eval(ctx, Order::Any);
+    let workspace = ctx.workspace.clone();
+    let path = async_stream::stream! {
+        // Like Bazel, evaluate both arguments in full before searching, so that an error in
+        // either fails the query, even where the search could stop before reaching it.
+        let (from, to) = futures::join!(
+            from.try_collect::<Vec<_>>(),
+            to.try_collect::<Vec<_>>(),
+        );
+        let (from, to) = match (from, to) {
+            (Ok(from), Ok(to)) => (from, to),
+            (Err(error), _) | (_, Err(error)) => {
+                yield Err(error);
+                return;
+            }
+        };
+        let mut path = some_path(
+            from,
+            to.into_iter().map(|target| target.label).collect(),
+            |target: &ExpandedTarget| target.label.clone(),
+            move |target| {
+                let workspace = workspace.clone();
+                async move { unconfigured_dependencies(&workspace, &target).await }.boxed()
+            },
+        );
+        while let Some(result) = path.next().await {
+            yield result;
+        }
+    };
+    match order {
+        // From the start of the path to its end, as Bazel prints a top-level somepath().
+        Order::Any => path.boxed(),
+        Order::Sorted => sorted(path.boxed()),
+    }
+}
+
+/// A target that [`some_path`] reached, with the path that reached it.
+struct PathStep<T> {
+    target: T,
+    previous: Option<Arc<PathStep<T>>>,
+}
+
+/// Yields the targets on a path from one of `roots` to a target whose key is in `ends`, starting
+/// at the root, or nothing if no end is reachable. The search is breadth first, so the path is a
+/// shortest one, and ties go to the root, then the dependency, that comes first. It stops at the
+/// first end it reaches, without resolving that end's dependencies. Each target still to be
+/// visited keeps only the path that reached it.
+fn some_path<'a, T, K>(
+    roots: Vec<T>,
+    ends: HashSet<K>,
+    key: impl Fn(&T) -> K + Clone + Send + 'a,
+    dependencies: impl Fn(T) -> BoxFuture<'a, anyhow::Result<Vec<T>>> + Send + 'a,
+) -> BoxStream<'a, Result<T, String>>
+where
+    T: Clone + Send + Sync + 'a,
+    K: Eq + std::hash::Hash + Send + 'a,
+{
+    let roots = roots.into_iter().map(|target| {
+        Ok(Arc::new(PathStep {
+            target,
+            previous: None,
+        }))
+    });
+    let step_key = key.clone();
+    let mut steps = breadth_first(
+        stream::iter(roots).boxed(),
+        None,
+        move |step: &Arc<PathStep<T>>| step_key(&step.target),
+        move |step| {
+            let found = dependencies(step.target.clone());
+            async move {
+                Ok(found
+                    .await?
+                    .into_iter()
+                    .map(|target| {
+                        Arc::new(PathStep {
+                            target,
+                            previous: Some(step.clone()),
+                        })
+                    })
+                    .collect())
+            }
+            .boxed()
+        },
+    );
+    async_stream::stream! {
+        while let Some(step) = steps.next().await {
+            let step = match step {
+                Ok(step) => step,
+                Err(error) => {
+                    yield Err(error);
+                    return;
+                }
+            };
+            if ends.contains(&key(&step.target)) {
+                let mut path = Vec::new();
+                let mut at = Some(step);
+                while let Some(step) = at {
+                    path.push(step.target.clone());
+                    at = step.previous.clone();
+                }
+                for target in path.into_iter().rev() {
+                    yield Ok(target);
+                }
+                return;
+            }
         }
     }
     .boxed()
@@ -498,6 +621,12 @@ where
         }
     };
     let ast = crate::query_syntax::parse(query)?;
+    // Like Bazel, label order doesn't apply to a top-level somepath(), which prints its path in
+    // dependency order.
+    let order = match &ast.inner {
+        Expr::Function("somepath", _) => Order::Any,
+        _ => order,
+    };
 
     let workspace = Workspace::new(".", options)
         .await
@@ -671,6 +800,63 @@ mod tests {
             ["x", "c", "a", "b", "d"]
         );
         assert_eq!(traverse(&["x", "a"], Some(1)).await, ["x", "a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn some_path_finds_a_shortest_path_to_the_first_end_reached() {
+        // `broken` has no entry, so resolving its dependencies fails.
+        let edges = HashMap::from([
+            ("a", vec!["b", "c"]),
+            ("b", vec!["d"]),
+            ("c", vec!["d", "e"]),
+            ("d", vec!["cycle"]),
+            ("cycle", vec!["c"]),
+            ("e", vec!["broken"]),
+            ("leaf", vec![]),
+        ]);
+        let search = |roots: &[&'static str], ends: &[&'static str]| {
+            let edges = edges.clone();
+            some_path(
+                roots.to_vec(),
+                ends.iter().copied().collect(),
+                |name: &&'static str| *name,
+                move |name| {
+                    let dependencies = edges.get(name).cloned();
+                    async move {
+                        dependencies.ok_or_else(|| anyhow::anyhow!("cannot resolve `{name}`"))
+                    }
+                    .boxed()
+                },
+            )
+            .collect::<Vec<_>>()
+        };
+        let path = |names: &[&'static str]| names.iter().map(|name| Ok(*name)).collect::<Vec<_>>();
+
+        // Of the two shortest paths, the one through the first dependency wins, and so does the
+        // end reached first.
+        assert_eq!(search(&["a"], &["d"]).await, path(&["a", "b", "d"]));
+        assert_eq!(search(&["a"], &["e", "d"]).await, path(&["a", "b", "d"]));
+        assert_eq!(search(&["a"], &["e"]).await, path(&["a", "c", "e"]));
+        // The path is in dependency order, through a cycle.
+        assert_eq!(
+            search(&["b"], &["c"]).await,
+            path(&["b", "d", "cycle", "c"])
+        );
+        // Like Bazel, a root that is an end is a path by itself, even if another root leads to it.
+        assert_eq!(search(&["a"], &["a"]).await, path(&["a"]));
+        assert_eq!(search(&["b", "d"], &["d"]).await, path(&["d"]));
+        // With no path, the search covers the whole closure, through cycles, and fails if any of
+        // it does.
+        assert_eq!(search(&["leaf"], &["a"]).await, path(&[]));
+        assert_eq!(
+            search(&["d"], &["a"]).await,
+            vec![Err("cannot resolve `broken`".to_owned())]
+        );
+        // The search stops at the end, before resolving its dependencies.
+        assert_eq!(
+            search(&["a"], &["broken"]).await,
+            path(&["a", "c", "e", "broken"])
+        );
     }
 
     #[tokio::test]
