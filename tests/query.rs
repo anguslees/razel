@@ -453,18 +453,17 @@ fn somepath_query_prints_a_shortest_path_in_dependency_order() {
 }
 
 #[test]
-fn somepath_query_fails_for_bad_arguments() {
+fn somepath_query_fails_for_errors_it_reaches() {
     let query = |expression: &str| {
         fixture_command("somepath")
             .args(["query", expression])
             .assert()
     };
-    // Either argument's errors fail the query, even if a path doesn't need it.
     for expression in [
         "somepath(//:a, //:missing)",
         "somepath(//:missing, //:a)",
-        "somepath(//:a + //:missing, //:a)",
-        "somepath(//:a, //:a + //:missing)",
+        "somepath(//:a, //:missing + //:a)",
+        "somepath(//:missing + //:a, //:a)",
     ] {
         query(expression)
             .code(7)
@@ -473,11 +472,36 @@ fn somepath_query_fails_for_bad_arguments() {
                 "no such target '//:missing': target 'missing' not declared in package ''",
             ));
     }
+    // Without a path, the search reaches every dependency.
+    query("somepath(//:partly_broken, //:unrelated)")
+        .code(7)
+        .stdout("")
+        .stderr(predicate::str::contains("Package 'missing' not found"));
     for expression in ["somepath(//:a)", "somepath(//:a, //:b, //:c)"] {
         query(expression)
             .failure()
             .stdout("")
             .stderr(predicate::str::contains("somepath() expects two arguments"));
+    }
+}
+
+#[test]
+fn somepath_query_succeeds_before_errors_it_does_not_reach() {
+    // Bazel evaluates both arguments and loads the whole closure first, so it fails all of these.
+    for (expression, path) in [
+        ("somepath(//:a + //:missing, //:a)", "//:a\n"),
+        ("somepath(//:a, //:a + //:missing)", "//:a\n"),
+        ("somepath(//:missing, //:a - //:a)", ""),
+        (
+            "somepath(//:partly_broken, //:d)",
+            "//:partly_broken\n//:d\n",
+        ),
+    ] {
+        fixture_command("somepath")
+            .args(["query", expression])
+            .assert()
+            .success()
+            .stdout(path);
     }
 }
 

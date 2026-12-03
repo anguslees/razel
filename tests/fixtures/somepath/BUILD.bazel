@@ -37,6 +37,20 @@ filegroup(
 
 filegroup(name = "unrelated")
 
+# A path from partly_broken to d doesn't need the missing package that z_broken depends on.
+filegroup(
+    name = "partly_broken",
+    srcs = [
+        ":d",
+        ":z_broken",
+    ],
+)
+
+filegroup(
+    name = "z_broken",
+    srcs = ["//missing:target"],
+)
+
 # Like upstream Bazel's test_query_sees_aspect_hints_deps_on_starlark_rule, paths follow
 # aspect_hints.
 custom_rule(name = "hint")
