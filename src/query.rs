@@ -349,6 +349,18 @@ struct PathStep<T> {
     previous: Option<Arc<PathStep<T>>>,
 }
 
+impl<T> Drop for PathStep<T> {
+    /// The default drop frees each step from inside its successor's drop, nesting a call per step,
+    /// so a long enough path overflows the stack. Instead, free the steps that this one solely
+    /// owns in a loop.
+    fn drop(&mut self) {
+        let mut previous = self.previous.take();
+        while let Some(mut step) = previous.and_then(Arc::into_inner) {
+            previous = step.previous.take();
+        }
+    }
+}
+
 /// Yields the targets on a path from one of `roots` to one of `ends`, starting at the root, or
 /// nothing if no end is reachable.
 ///
@@ -934,6 +946,47 @@ mod tests {
                 failed("error")
             );
         }
+    }
+
+    #[test]
+    fn long_paths_drop_without_deep_recursion() {
+        let extend = |previous, target| Some(Arc::new(PathStep { target, previous }));
+        // Two paths that share their first 100,000 steps.
+        let mut shared = None;
+        for target in 0..100_000 {
+            shared = extend(shared, target);
+        }
+        let kept = extend(shared.clone(), -1);
+        let mut dropped = shared;
+        for target in 100_000..200_000 {
+            dropped = extend(dropped, target);
+        }
+        // Dropping a path recursively would overflow this stack.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || drop(dropped))
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // Steps that another path shares stay.
+        let mut targets = Vec::new();
+        let mut at = kept.as_deref();
+        while let Some(step) = at {
+            targets.push(step.target);
+            at = step.previous.as_deref();
+        }
+        assert!(
+            targets
+                .into_iter()
+                .eq([-1].into_iter().chain((0..100_000).rev()))
+        );
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || drop(kept))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[tokio::test]
