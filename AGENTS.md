@@ -19,5 +19,6 @@ The `razel` command must mimick the `bazel` command, with the same subcommands. 
 
 *   Follow standard Rust coding conventions.
 *   Write unit and integration tests for new features.
+*   Test remote execution and caching against the shared in-process NativeLink service in `src/rbe/testenv.rs`: unit tests get a client of it from `rbe::testing::client()`, or one per digest function the service supports from `rbe::testing::clients()`. Use contents unique to each test, since tests share the service.
 *   Ensure code is well-documented.
 *   Run `cargo fmt --all -- --check` to ensure proper formatting before committing Rust code.

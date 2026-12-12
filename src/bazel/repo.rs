@@ -346,9 +346,9 @@ impl File for LocalFile {
 
     fn digest(
         &self,
-        _digest_function: DigestFunction,
+        digest_function: DigestFunction,
     ) -> BoxFuture<'_, Result<Digest, std::io::Error>> {
-        async move { todo!("Implement digest for LocalFile") }.boxed()
+        crate::rbe::digest::digest_file(self.path.clone(), digest_function).boxed()
     }
 }
 
@@ -436,9 +436,10 @@ impl File for InMemoryFile {
 
     fn digest(
         &self,
-        _digest_function: DigestFunction,
+        digest_function: DigestFunction,
     ) -> BoxFuture<'_, Result<Digest, std::io::Error>> {
-        async move { todo!("Implement digest for InMemoryFile") }.boxed()
+        let digest = crate::rbe::digest::digest_of(digest_function, &self.content);
+        futures::future::ready(digest.map_err(std::io::Error::from)).boxed()
     }
 }
 
@@ -659,6 +660,98 @@ pub mod test {
             .collect::<anyhow::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(paths, ["a", "a-", "a/child", "a0"]);
+    }
+
+    #[tokio::test]
+    async fn local_and_in_memory_files_have_digests() {
+        use crate::rbe::digest::{SUPPORTED, digest_of};
+
+        let contents = b"local_and_in_memory_files_have_digests".to_vec();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("file.txt"), &contents).unwrap();
+        let local = LocalFileStore::new(directory.path().to_owned())
+            .read_file("file.txt")
+            .await
+            .unwrap();
+        let in_memory =
+            InMemoryFileStore::new(HashMap::from([("file.txt".to_owned(), contents.clone())]))
+                .read_file("file.txt")
+                .await
+                .unwrap();
+        for function in SUPPORTED {
+            let expected = digest_of(function, &contents).unwrap();
+            assert_eq!(local.digest(function).await.unwrap(), expected);
+            assert_eq!(in_memory.digest(function).await.unwrap(), expected);
+        }
+        let error = in_memory
+            .digest(DigestFunction::Sha256tree)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        let error = local.digest(DigestFunction::Vso).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn repository_reads_packages_from_remote_cas() {
+        use crate::rbe::file_store::CasFileStore;
+        use crate::rbe::testing::{self, Input};
+
+        let client = testing::client();
+        let root = testing::upload_tree(
+            &client,
+            &[
+                Input::File(
+                    "MODULE.bazel",
+                    b"module(name = \"repository_reads_packages_from_remote_cas\")",
+                ),
+                Input::File("BUILD.bazel", b""),
+                Input::File("pkg/BUILD", b"filegroup(name = \"legacy\")"),
+                Input::File("pkg/nested/BUILD.bazel", b""),
+                Input::File("pkg/nested/data/file.txt", b""),
+                Input::Symlink("linked", "pkg/nested"),
+            ],
+            &[],
+        )
+        .await;
+        let files: BoxFileStore<'static> = std::sync::Arc::from(DynFileStore::new_box(Box::new(
+            crate::bazel::package::TypeErasingFileStore(CasFileStore::new(client, root)),
+        )));
+        let repository = Repository {
+            repo_name: ApparentRepo::new("root"),
+            canonical_name: MAIN_REPO,
+            repo_mapping: RepositoryMapping {
+                repo_mapping: HashMap::new(),
+            },
+            files,
+        };
+
+        let package = repository.read_package("pkg").await.unwrap();
+        assert_eq!(package.build_file_name(), "BUILD");
+        let mut contents = String::new();
+        package
+            .build_file()
+            .open()
+            .await
+            .unwrap()
+            .read_to_string(&mut contents)
+            .await
+            .unwrap();
+        assert_eq!(contents, "filegroup(name = \"legacy\")");
+        let error = repository
+            .read_package("pkg/nested/data")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        let paths = repository
+            .subpackage_paths("")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(paths, ["linked", "pkg", "pkg/nested"]);
     }
 
     #[tokio::test]
