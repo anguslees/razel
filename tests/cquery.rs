@@ -532,6 +532,21 @@ fn exact_patterns_must_name_existing_targets() {
 }
 
 #[test]
+fn invalid_target_platforms_are_command_line_errors() {
+    // Like Bazel, build options that make no configuration are an error on the command line.
+    for (platform, message) in [
+        ("//:tool", "is not a platform rule"),
+        ("//:does_not_exist", "does not exist"),
+        ("//:invalid_color_platform", "multiple values"),
+    ] {
+        let result = output(&["cquery", &format!("--platforms={platform}"), "//:selected"]);
+        assert_eq!(result.status.code(), Some(2), "{platform}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(message), "{platform}: {stderr}");
+    }
+}
+
+#[test]
 fn none_select_branches_leave_attributes_unset() {
     // An optional label without a default is unset, while its select() keys stay dependencies.
     for (args, selected) in [(&[][..], None), (&["--cpu=arm"][..], Some("//:arm.txt"))] {

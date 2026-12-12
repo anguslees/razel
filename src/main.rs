@@ -565,6 +565,7 @@ impl RazelError {
                 Self::CommandLineError(error.into())
             }
             query::QueryError::NotInWorkspace(error) => Self::CommandLineError(error.into()),
+            query::QueryError::Configuration(error) => Self::CommandLineError(error),
             query::QueryError::Environment(error) | query::QueryError::Output(error) => {
                 Self::LocalEnvironmentalError(error.into())
             }

@@ -47,6 +47,9 @@ pub enum QueryError {
     Evaluation(anyhow::Error),
     /// A failure that fails the build, rather than just the query, as in `aquery`.
     Analysis(anyhow::Error),
+    /// Build options that don't make a valid configuration, such as a `--platforms` target that
+    /// isn't a platform. Like Bazel, this is an error on the command line.
+    Configuration(anyhow::Error),
     Output(std::io::Error),
 }
 
@@ -61,7 +64,9 @@ impl fmt::Display for QueryError {
             ),
             Self::NotInWorkspace(error) => error.fmt(formatter),
             Self::Environment(error) => error.fmt(formatter),
-            Self::Evaluation(error) | Self::Analysis(error) => write!(formatter, "{error:#}"),
+            Self::Evaluation(error) | Self::Analysis(error) | Self::Configuration(error) => {
+                write!(formatter, "{error:#}")
+            }
             Self::Output(error) => error.fmt(formatter),
         }
     }
@@ -74,7 +79,9 @@ impl std::error::Error for QueryError {
             Self::UnsupportedOrderOutput(_) => None,
             Self::NotInWorkspace(error) => Some(error),
             Self::Environment(error) => Some(error),
-            Self::Evaluation(error) | Self::Analysis(error) => Some(error.as_ref()),
+            Self::Evaluation(error) | Self::Analysis(error) | Self::Configuration(error) => {
+                Some(error.as_ref())
+            }
             Self::Output(error) => Some(error),
         }
     }

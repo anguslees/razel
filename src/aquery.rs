@@ -573,10 +573,14 @@ impl<'a> ActionAnalysis<'a> {
             .await
     }
 
-    /// The files that `label` provides in `configuration`.
+    /// The files that `label` provides in `configuration`. `path` holds the targets whose files
+    /// are being found, each depending on the next, so that a target that depends on itself fails
+    /// rather than recursing forever. The universe traversal reports such a cycle too, but only
+    /// after it yields the targets before it, which may then be analyzed first.
     fn provided<'s>(
         self,
         cache: &'s ProvidedCache,
+        path: &'s mut Vec<(CanonicalLabel<'static>, ConfigurationKind)>,
         label: CanonicalLabel<'static>,
         configuration: ConfigurationKind,
     ) -> BoxFuture<'s, anyhow::Result<Arc<Provided>>>
@@ -588,7 +592,16 @@ impl<'a> ActionAnalysis<'a> {
             if let Some(provided) = cache.lock().unwrap().get(&key) {
                 return Ok(provided.clone());
             }
-            let provided = Arc::new(self.analyze_provided(cache, &key.0, configuration).await?);
+            if path.contains(&key) {
+                // As cquery reports it.
+                anyhow::bail!("configured dependency cycle detected at `{}`", key.0);
+            }
+            path.push(key.clone());
+            let provided = self
+                .analyze_provided(cache, path, &key.0, configuration)
+                .await;
+            path.pop();
+            let provided = Arc::new(provided?);
             cache.lock().unwrap().insert(key, provided.clone());
             Ok(provided)
         }
@@ -598,6 +611,7 @@ impl<'a> ActionAnalysis<'a> {
     async fn analyze_provided(
         self,
         cache: &ProvidedCache,
+        path: &mut Vec<(CanonicalLabel<'static>, ConfigurationKind)>,
         label: &CanonicalLabel<'static>,
         configuration: ConfigurationKind,
     ) -> anyhow::Result<Provided> {
@@ -628,7 +642,12 @@ impl<'a> ActionAnalysis<'a> {
             Some("filegroup") => {
                 let mut files = UniqueFiles::default();
                 for source in attributes.labels("srcs")? {
-                    files.extend(&self.provided(cache, source, configuration).await?.files);
+                    files.extend(
+                        &self
+                            .provided(cache, path, source, configuration)
+                            .await?
+                            .files,
+                    );
                 }
                 Ok(Provided {
                     label: label.clone(),
@@ -641,7 +660,8 @@ impl<'a> ActionAnalysis<'a> {
                     anyhow::bail!("alias `{label}` must have one actual target");
                 };
                 Ok(Arc::unwrap_or_clone(
-                    self.provided(cache, actual.clone(), configuration).await?,
+                    self.provided(cache, path, actual.clone(), configuration)
+                        .await?,
                 ))
             }
             Some("genrule") => {
@@ -695,7 +715,9 @@ impl<'a> ActionAnalysis<'a> {
         let mut locations = LocationMap::default();
         let mut sources = UniqueFiles::default();
         for source in attributes.labels("srcs")? {
-            let provided = self.provided(&cache, source.clone(), configuration).await?;
+            let provided = self
+                .provided(&cache, &mut Vec::new(), source.clone(), configuration)
+                .await?;
             sources.extend(&provided.files);
             locations.add(source, provided.files.iter().cloned());
         }
@@ -707,7 +729,7 @@ impl<'a> ActionAnalysis<'a> {
         let mut tools = UniqueFiles::default();
         for tool in attributes.labels("tools")? {
             let provided = self
-                .provided(&cache, tool.clone(), tools_configuration)
+                .provided(&cache, &mut Vec::new(), tool.clone(), tools_configuration)
                 .await?;
             tools.extend(&provided.files);
             // A tool's location is the file that runs it, if any. Both the label in `tools` and
@@ -1147,6 +1169,26 @@ async fn explicit_target(
     )))
 }
 
+/// Why the target that `pattern` names explicitly is incompatible with the target platform, if
+/// it names one and it is.
+async fn requested_incompatibility(
+    workspace: &Arc<Workspace>,
+    actions: ActionAnalysis<'_>,
+    pattern: &str,
+) -> anyhow::Result<Option<Arc<Incompatible>>> {
+    // Evaluation reports patterns that match nothing.
+    let Some(label) = explicit_target(workspace, pattern).await? else {
+        return Ok(None);
+    };
+    let Some(loaded) = workspace.load_target(&label).await? else {
+        return Ok(None);
+    };
+    let target = ConfiguredTarget::new(loaded, ConfigurationKind::Target);
+    actions
+        .incompatibility(label, target.configuration, &mut Vec::new())
+        .await
+}
+
 /// Runs `aquery`, writing the actions of the configured targets that `query` yields.
 pub(crate) async fn aquery<W>(
     out: &mut W,
@@ -1166,7 +1208,9 @@ where
     let workspace = Workspace::new(".", invocation_options)
         .await
         .map_err(crate::query::workspace_error)?;
-    let configurations = Configurations::new(&workspace, build_options).await?;
+    let configurations = Configurations::new(&workspace, build_options)
+        .await
+        .map_err(QueryError::Configuration)?;
     let mut universe = Vec::new();
     collect_target_patterns(&ast.inner, &mut universe);
     let analysis = Analysis {
@@ -1180,21 +1224,15 @@ where
         compatibility: &compatibility,
     };
     // Like Bazel, fail before writing anything if a target that a pattern names explicitly is
-    // incompatible.
+    // incompatible. Like the analysis of every target, this fails the build if it fails.
     for pattern in &universe {
-        // Evaluation reports patterns that match nothing.
-        if let Some(label) = explicit_target(&workspace, pattern).await?
-            && let Some(loaded) = workspace.load_target(&label).await?
+        if let Some(incompatible) = requested_incompatibility(&workspace, actions, pattern)
+            .await
+            .map_err(QueryError::Analysis)?
         {
-            let target = ConfiguredTarget::new(loaded, ConfigurationKind::Target);
-            if let Some(incompatible) = actions
-                .incompatibility(label, target.configuration, &mut Vec::new())
-                .await?
-            {
-                return Err(QueryError::Analysis(
-                    incompatible.requested_error(&configurations),
-                ));
-            }
+            return Err(QueryError::Analysis(
+                incompatible.requested_error(&configurations),
+            ));
         }
     }
     let scope = Scope::new(ActionEnvironment {
@@ -1345,8 +1383,12 @@ mod tests {
             filters("mnemonic(Genrule)").unwrap_err(),
             "aquery filter functions (inputs, outputs, mnemonics) must have exactly 2 arguments"
         );
-        // Filters off the chain are checked when they are evaluated.
+        // Filters off the chain are checked when they are evaluated. Like Bazel, the chain only
+        // follows the first argument that is a function call, so a filter in a later argument is
+        // off it, and passes its targets on.
         assert!(filters("deps(//:a + inputs('(', //:b))").is_ok());
+        assert!(filters("somepath(deps(//:a), inputs('.*', //:b))").is_ok());
+        assert!(filters("somepath(//:a, inputs('.*', //:b))").is_err());
     }
 
     #[test]

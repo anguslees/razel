@@ -333,6 +333,49 @@ fn invalid_filters_fail_with_the_expression() {
 }
 
 #[test]
+fn dependency_cycles_fail_analysis_without_recursing_forever() {
+    // Like Bazel, a cycle fails the build. The universe traversal reports it too, but only after
+    // it yields the genrule, whose analysis then meets the cycle first.
+    for (target, cycle) in [
+        ("//cycle:uses_groups", "@@//cycle:group_a"),
+        ("//cycle:uses_aliases", "@@//cycle:alias_a"),
+    ] {
+        let output = aquery(&[target]);
+        assert_eq!(output.status.code(), Some(1), "{target}");
+        assert!(output.stdout.is_empty(), "{target}");
+        assert_eq!(
+            stderr(&output),
+            format!("Error: configured dependency cycle detected at `{cycle}`\n"),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn invalid_options_and_missing_targets_exit_like_bazel() {
+    // Like Bazel, build options that make no configuration are an error on the command line.
+    for platform in ["//:tool", "//:missing", "//missing:platform"] {
+        let output = aquery(&[&format!("--platforms={platform}"), "//:generate"]);
+        assert_eq!(output.status.code(), Some(2), "{platform}");
+        assert!(output.stdout.is_empty(), "{platform}");
+    }
+    // A missing target fails analysis, so the build fails, even when only the check that named
+    // targets are compatible loads it.
+    for args in [
+        &["//missing:target"][..],
+        &["--platforms=//:red_platform", "//missing:target"],
+    ] {
+        let output = aquery(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("Package 'missing' not found"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn genrule_errors_match_bazel() {
     for (target, error) in [
         (
@@ -447,6 +490,15 @@ fn somepath_yields_the_actions_of_targets_on_the_path() {
         matching("inputs('.*tool.sh', somepath(//pkg, //:a.txt))"),
         ["action 'Generating @@//:generate'"]
     );
+
+    // Like Bazel's, only a filter in the first argument that is a function call is on the outermost
+    // chain. A filter elsewhere passes its targets on, filtering nothing.
+    for query in [
+        "somepath(deps(//pkg, 0), inputs('.*', //:a.txt))",
+        "somepath(deps(//pkg, 0), mnemonic(Nothing, //:a.txt))",
+    ] {
+        assert_eq!(matching(query), path, "{query}");
+    }
 
     // As for any other function, a filter can't be one of its arguments.
     for query in [

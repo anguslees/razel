@@ -8,7 +8,7 @@ use crate::bazel::rule::{
     ConditionMatch, DirectAttributeValue, Rule,
 };
 use crate::bazel::target::Target;
-use crate::query::QueryOutput;
+use crate::query::{QueryError, QueryOutput};
 use crate::query_engine::{
     Dependencies, Order, QueryEnvironment, QueryResults, QueryTarget, Scope, failure,
 };
@@ -1091,7 +1091,7 @@ pub(crate) async fn cquery<W>(
     options: &crate::BuildOptions,
     output: QueryOutput,
     query: &str,
-) -> Result<(), crate::query::QueryError>
+) -> Result<(), QueryError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -1099,7 +1099,9 @@ where
     let workspace = Workspace::new(".", invocation_options)
         .await
         .map_err(crate::query::workspace_error)?;
-    let configurations = Configurations::new(&workspace, options).await?;
+    let configurations = Configurations::new(&workspace, options)
+        .await
+        .map_err(QueryError::Configuration)?;
     let mut universe = Vec::new();
     collect_target_patterns(&ast.inner, &mut universe);
     let scope = Scope::new(ConfiguredEnvironment::new(Analysis {
