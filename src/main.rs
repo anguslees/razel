@@ -21,6 +21,7 @@ mod query_syntax;
 mod shared_error;
 mod starlark;
 mod startup;
+mod stream_dispatch;
 pub mod stream_tee;
 mod workspace;
 

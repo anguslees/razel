@@ -1236,11 +1236,9 @@ where
         }
     }
     let scope = Scope::new(ActionEnvironment {
-        configured: ConfiguredEnvironment::new(analysis),
+        configured: ConfiguredEnvironment::new(analysis).await,
     });
     let targets = scope.eval(&ast.inner, Order::Any);
-    // Every pattern now has its own reader of the universe; see `cquery`.
-    drop(scope);
 
     // Analyze a few targets ahead, so that loading overlaps with writing, keeping their order.
     // Incompatible targets are skipped, so they have no actions.
