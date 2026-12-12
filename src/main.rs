@@ -14,6 +14,7 @@ mod bep;
 mod cquery;
 mod query;
 mod query_syntax;
+mod rbe;
 mod shared_error;
 mod starlark;
 mod startup;
@@ -641,6 +642,11 @@ async fn run() -> Result<(), RazelError> {
         .startup
         .rc_files()
         .await
+        .map_err(RazelError::CommandLineError)?;
+    // Like Bazel, reject a digest function that razel can't use, though only remote services
+    // use one so far.
+    cli.startup
+        .digest_function()
         .map_err(RazelError::CommandLineError)?;
     if !cli.startup.quiet() {
         for rc_file in rc_files {

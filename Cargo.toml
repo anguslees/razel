@@ -13,7 +13,9 @@ tokio = { version = "1", features = [
     "signal",
     "tracing",
     "io-std",
+    "sync",
 ] }
+# TLS is rustls, with Graviola's cryptography (below) rather than tonic's C-based providers.
 tonic = { version = "0.14", features = ["zstd", "tls-native-roots"] }
 fastrace = { version = "0.7", features = ["enable"] }
 starlark = "0.14"
@@ -38,9 +40,21 @@ prost-reflect = { version = "0.16", features = ["serde", "text-format"] }
 prost-types = "0.14"
 serde_json = "1.0"
 uuid = { version = "1.18", features = ["v4"] }
+blake3 = "1.8"
+hex = "0.4"
+md-5 = "0.11"
+mur3 = "0.1"
+sha1 = "0.11"
+sha2 = "0.11"
+tokio-util = { version = "0.7", features = ["io"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# rustls' cryptography for TLS, written in Rust, so it needs no C toolchain or library. It only
+# supports these architectures.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+rustls-graviola = "0.4"
 
 [build-dependencies]
 prost-build = "0.14"
@@ -52,3 +66,7 @@ assert_cmd = "2.0"
 assert_fs = "1.0"
 predicates = "3.0"
 proptest = "1.0"
+tempfile = "3"
+# NativeLink isn't on crates.io. Tests run it in-process as their RBE service (see src/rbe/testenv.rs).
+nativelink = { git = "https://github.com/TraceMachina/nativelink", tag = "v1.9.5" }
+nativelink-config = { git = "https://github.com/TraceMachina/nativelink", tag = "v1.9.5" }
