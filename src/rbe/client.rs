@@ -1,0 +1,1381 @@
+//! A client for the [Remote Execution API]: the capabilities, content-addressable storage (CAS),
+//! ByteStream, action cache, and execution services of a remote cache or RBE service.
+//!
+//! [Remote Execution API]: https://github.com/bazelbuild/remote-apis
+
+use super::digest::{self, Hasher, PREFERRED, SUPPORTED};
+use crate::bazel::package::{Digest, DigestFunction};
+use bazel_remote_apis::build::bazel::remote::execution::v2 as reapi;
+use bazel_remote_apis::google::bytestream::{self, byte_stream_client::ByteStreamClient};
+use bazel_remote_apis::google::longrunning::{Operation, operation};
+use bazel_remote_apis::google::rpc;
+use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use prost::Message;
+use reapi::action_cache_client::ActionCacheClient;
+use reapi::capabilities_client::CapabilitiesClient;
+use reapi::content_addressable_storage_client::ContentAddressableStorageClient;
+use reapi::execution_client::ExecutionClient;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::OnceCell;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tonic::{Code, Status};
+
+/// The limit on the total size of a batch request or response, when the server sets none: gRPC's
+/// default maximum message size. Razel also keeps to it when the server allows more, since that's
+/// as large a message as razel's client accepts.
+const DEFAULT_MAX_BATCH_TOTAL_SIZE: usize = 4 * 1024 * 1024;
+
+/// What each blob adds to the size of a batch request or response besides its contents: its digest,
+/// its status, and their framing. This overestimates, to keep batches within the limit.
+const BATCH_OVERHEAD_PER_BLOB: usize = 256;
+
+/// How many bytes of a blob each ByteStream write request carries.
+const WRITE_CHUNK_SIZE: usize = 64 * 1024;
+
+/// How many batch or ByteStream uploads [`RemoteClient::upload_blobs`] makes at once.
+const MAX_CONCURRENT_UPLOADS: usize = 16;
+
+/// The gRPC metadata key under which REAPI clients describe themselves and their requests.
+const REQUEST_METADATA_KEY: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
+
+/// The `type_url` of an `ExecuteResponse` packed in an `Operation`.
+const EXECUTE_RESPONSE_TYPE_URL: &str =
+    "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse";
+
+/// A connection to one instance of a Remote Execution API service.
+///
+/// The client uses one digest function for all its digests, which it chooses from those the
+/// server supports when it first needs one: see [`RemoteClient::digest_function`].
+///
+/// Cloning a client is cheap: clones share their connection, and what they learn of the server's
+/// capabilities.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteClient {
+    channel: Channel,
+    instance_name: Arc<str>,
+    /// The digest function to use, as `--digest_function` gives, or `None` for the client to
+    /// choose one.
+    requested_digest_function: Option<DigestFunction>,
+    capabilities: Arc<OnceCell<reapi::ServerCapabilities>>,
+    digest_function: Arc<OnceCell<DigestFunction>>,
+    request_metadata: MetadataValue<tonic::metadata::Binary>,
+}
+
+impl RemoteClient {
+    /// A client of `instance_name` at `channel`.
+    pub(crate) fn new(channel: Channel, instance_name: impl Into<Arc<str>>) -> Self {
+        let request_metadata = reapi::RequestMetadata {
+            tool_details: Some(reapi::ToolDetails {
+                tool_name: "razel".to_owned(),
+                tool_version: env!("CARGO_PKG_VERSION").to_owned(),
+            }),
+            ..Default::default()
+        };
+        Self {
+            channel,
+            instance_name: instance_name.into(),
+            requested_digest_function: None,
+            capabilities: Arc::default(),
+            digest_function: Arc::default(),
+            request_metadata: MetadataValue::from_bytes(&request_metadata.encode_to_vec()),
+        }
+    }
+
+    /// This client, but using `function` for its digests, as `--digest_function` asks, rather
+    /// than choosing a function. It fails to make requests if the server doesn't support
+    /// `function`.
+    pub(crate) fn with_digest_function(self, function: DigestFunction) -> Self {
+        Self {
+            requested_digest_function: Some(function),
+            digest_function: Arc::default(),
+            ..self
+        }
+    }
+
+    /// A client of `instance_name` at `target`, which is a URI like Bazel's `--remote_executor`
+    /// and `--remote_cache` take: `grpc://host:port` for plaintext, or `grpcs://host:port` or just
+    /// `host:port` for TLS.
+    ///
+    /// This doesn't connect yet: the client connects when it first makes a request, so commands
+    /// that don't use the service don't wait for it. It must be called in a Tokio runtime, and the
+    /// client only works while that runtime runs.
+    pub(crate) fn connect_lazy(
+        target: &str,
+        instance_name: impl Into<Arc<str>>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self::new(endpoint(target)?.connect_lazy(), instance_name))
+    }
+
+    pub(crate) fn instance_name(&self) -> &str {
+        &self.instance_name
+    }
+
+    /// The digest function of this client's digests, which is chosen once per client and its
+    /// clones, from the functions that the server supports.
+    ///
+    /// REAPI has no negotiation beyond that: the server lists the functions it supports in its
+    /// capabilities, and each request names the one the client chose. If the client was given a
+    /// function with [`RemoteClient::with_digest_function`], it checks that the server supports it,
+    /// as Bazel does. Otherwise it chooses the first of [`PREFERRED`] that the server supports:
+    /// BLAKE3, or SHA-256 like Bazel.
+    pub(crate) async fn digest_function(&self) -> Result<DigestFunction, Status> {
+        self.digest_function
+            .get_or_try_init(|| async {
+                choose_digest_function(self.capabilities().await?, self.requested_digest_function)
+            })
+            .await
+            .copied()
+    }
+
+    /// The digest of `data`, under this client's digest function.
+    pub(crate) async fn digest_of(&self, data: &[u8]) -> Result<Digest, Status> {
+        let function = self.digest_function().await?;
+        digest::digest_of(function, data).map_err(|error| Status::unimplemented(error.to_string()))
+    }
+
+    /// The capabilities of the server, which are fetched once per client and its clones.
+    pub(crate) async fn capabilities(&self) -> Result<&reapi::ServerCapabilities, Status> {
+        self.capabilities
+            .get_or_try_init(|| async {
+                let request = reapi::GetCapabilitiesRequest {
+                    instance_name: self.instance_name.to_string(),
+                };
+                let response = CapabilitiesClient::new(self.channel.clone())
+                    .get_capabilities(self.request(request))
+                    .await?;
+                Ok(response.into_inner())
+            })
+            .await
+    }
+
+    /// The most that the blobs of one batch request or response may total.
+    async fn max_batch_total_size(&self) -> Result<usize, Status> {
+        let server_limit = self
+            .capabilities()
+            .await?
+            .cache_capabilities
+            .as_ref()
+            .map_or(0, |capabilities| capabilities.max_batch_total_size_bytes);
+        Ok(match usize::try_from(server_limit) {
+            Ok(limit) if limit > 0 => limit.min(DEFAULT_MAX_BATCH_TOTAL_SIZE),
+            _ => DEFAULT_MAX_BATCH_TOTAL_SIZE,
+        })
+    }
+
+    /// Which of `digests` the CAS doesn't have.
+    pub(crate) async fn find_missing_blobs(
+        &self,
+        digests: impl IntoIterator<Item = Digest>,
+    ) -> Result<Vec<Digest>, Status> {
+        let request = reapi::FindMissingBlobsRequest {
+            instance_name: self.instance_name.to_string(),
+            blob_digests: digests.into_iter().collect(),
+            digest_function: self.digest_function().await?.into(),
+        };
+        let response = self.cas().find_missing_blobs(self.request(request)).await?;
+        Ok(response.into_inner().missing_blob_digests)
+    }
+
+    /// Reads a blob from the CAS, checking that its contents match its digest.
+    pub(crate) async fn read_blob(&self, digest: &Digest) -> Result<Bytes, Status> {
+        let capacity = usize::try_from(digest.size_bytes).unwrap_or(0);
+        let mut contents = BytesMut::with_capacity(capacity);
+        let mut chunks = self.read_blob_stream(digest).await?;
+        while let Some(chunk) = chunks.try_next().await? {
+            contents.extend_from_slice(&chunk);
+        }
+        Ok(contents.freeze())
+    }
+
+    /// Streams a blob from the CAS with ByteStream, as the server sends it.
+    ///
+    /// This returns once the first of the contents arrive, so an error such as the blob being
+    /// missing is returned here, rather than from the stream. The stream checks that the contents
+    /// match the digest, and ends with an error if they don't.
+    pub(crate) async fn read_blob_stream(
+        &self,
+        digest: &Digest,
+    ) -> Result<BoxStream<'static, Result<Bytes, Status>>, Status> {
+        let function = self.digest_function().await?;
+        let mut verifier = Verifier::new(function, digest)?;
+        if digest.size_bytes == 0 {
+            // Servers needn't store the empty blob, so don't ask for it.
+            verifier.finish()?;
+            return Ok(stream::empty().boxed());
+        }
+        let request = bytestream::ReadRequest {
+            resource_name: self.blob_resource_name(function, digest),
+            read_offset: 0,
+            read_limit: 0,
+        };
+        let mut responses = self
+            .byte_stream()
+            .read(self.request(request))
+            .await?
+            .into_inner();
+        // Servers may only report errors after their response starts.
+        let first = responses.message().await?;
+        Ok(async_stream::try_stream! {
+            let mut next = first;
+            while let Some(response) = next {
+                verifier.update(&response.data)?;
+                yield Bytes::from(response.data);
+                next = responses.message().await?;
+            }
+            verifier.finish()?;
+        }
+        .boxed())
+    }
+
+    /// Reads blobs from the CAS in one request, which must fit in a batch. Unlike the other reads,
+    /// this doesn't check that contents match digests.
+    pub(crate) async fn batch_read_blobs(
+        &self,
+        digests: impl IntoIterator<Item = Digest>,
+    ) -> Result<Vec<(Digest, Result<Bytes, Status>)>, Status> {
+        let request = reapi::BatchReadBlobsRequest {
+            instance_name: self.instance_name.to_string(),
+            digests: digests.into_iter().collect(),
+            digest_function: self.digest_function().await?.into(),
+            ..Default::default()
+        };
+        let response = self.cas().batch_read_blobs(self.request(request)).await?;
+        response
+            .into_inner()
+            .responses
+            .into_iter()
+            .map(|response| {
+                let digest = response
+                    .digest
+                    .ok_or_else(|| Status::internal("BatchReadBlobs response has no digest"))?;
+                let result = match response.status {
+                    Some(status) if status.code != Code::Ok as i32 => Err(rpc_status(status)),
+                    _ => Ok(Bytes::from(response.data)),
+                };
+                Ok((digest, result))
+            })
+            .collect()
+    }
+
+    /// Writes blobs to the CAS in one request, which must fit in a batch.
+    pub(crate) async fn batch_update_blobs(
+        &self,
+        blobs: impl IntoIterator<Item = (Digest, Bytes)>,
+    ) -> Result<(), Status> {
+        let request = reapi::BatchUpdateBlobsRequest {
+            instance_name: self.instance_name.to_string(),
+            requests: blobs
+                .into_iter()
+                .map(
+                    |(digest, data)| reapi::batch_update_blobs_request::Request {
+                        digest: Some(digest),
+                        data: data.into(),
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+            digest_function: self.digest_function().await?.into(),
+        };
+        let response = self.cas().batch_update_blobs(self.request(request)).await?;
+        for response in response.into_inner().responses {
+            if let Some(status) = response.status
+                && status.code != Code::Ok as i32
+            {
+                let digest = response.digest.unwrap_or_default();
+                let status = rpc_status(status);
+                return Err(Status::new(
+                    status.code(),
+                    format!(
+                        "failed to upload blob {}: {}",
+                        digest::display(&digest),
+                        status.message()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes one blob, of any size, to the CAS with ByteStream.
+    pub(crate) async fn write_blob(&self, digest: &Digest, data: Bytes) -> Result<(), Status> {
+        if u64::try_from(digest.size_bytes) != Ok(data.len() as u64) {
+            return Err(Status::invalid_argument(format!(
+                "blob {} has {} bytes",
+                digest::display(digest),
+                data.len()
+            )));
+        }
+        let resource_name = self.upload_resource_name(self.digest_function().await?, digest);
+        let chunks = data.len().div_ceil(WRITE_CHUNK_SIZE).max(1);
+        let requests = stream::iter((0..chunks).map(move |index| {
+            let start = index * WRITE_CHUNK_SIZE;
+            let end = (start + WRITE_CHUNK_SIZE).min(data.len());
+            bytestream::WriteRequest {
+                // Only the first request needs to name the resource.
+                resource_name: if index == 0 {
+                    resource_name.clone()
+                } else {
+                    String::new()
+                },
+                write_offset: start as i64,
+                finish_write: index + 1 == chunks,
+                data: data.slice(start..end).into(),
+            }
+        }));
+        match self.byte_stream().write(self.request(requests)).await {
+            // A server that already has the blob may say so before all of it is sent, by
+            // returning its full size or `ALREADY_EXISTS`.
+            Ok(response) if response.get_ref().committed_size == digest.size_bytes => Ok(()),
+            Ok(response) => Err(Status::data_loss(format!(
+                "server committed {} of the {} bytes of blob {}",
+                response.get_ref().committed_size,
+                digest.size_bytes,
+                digest::display(digest)
+            ))),
+            Err(status) if status.code() == Code::AlreadyExists => Ok(()),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Uploads whichever of `blobs` the CAS doesn't already have: in batches where they fit, and
+    /// with ByteStream where they don't.
+    pub(crate) async fn upload_blobs(
+        &self,
+        blobs: impl IntoIterator<Item = (Digest, Bytes)>,
+    ) -> Result<(), Status> {
+        // Servers needn't store the empty blob.
+        let blobs: HashMap<Digest, Bytes> = blobs
+            .into_iter()
+            .filter(|(digest, _)| digest.size_bytes != 0)
+            .collect();
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let missing = self.find_missing_blobs(blobs.keys().cloned()).await?;
+        let limit = self.max_batch_total_size().await?;
+
+        let mut batches = Vec::new();
+        let mut streamed = Vec::new();
+        let mut batch = Vec::new();
+        let mut batch_size = 0;
+        for digest in missing {
+            let Some(data) = blobs.get(&digest) else {
+                continue;
+            };
+            let size = data.len() + BATCH_OVERHEAD_PER_BLOB;
+            if size > limit {
+                streamed.push((digest, data.clone()));
+                continue;
+            }
+            if batch_size + size > limit {
+                batches.push(std::mem::take(&mut batch));
+                batch_size = 0;
+            }
+            batch_size += size;
+            batch.push((digest, data.clone()));
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+
+        let batches = batches
+            .into_iter()
+            .map(|batch| self.batch_update_blobs(batch).boxed());
+        let streamed = streamed
+            .into_iter()
+            .map(|(digest, data)| async move { self.write_blob(&digest, data).await }.boxed());
+        stream::iter(batches.chain(streamed))
+            .buffer_unordered(MAX_CONCURRENT_UPLOADS)
+            .try_collect()
+            .await
+    }
+
+    /// The action cache's result for an action, or `None` if it has none.
+    pub(crate) async fn get_action_result(
+        &self,
+        action_digest: &Digest,
+    ) -> Result<Option<reapi::ActionResult>, Status> {
+        let request = reapi::GetActionResultRequest {
+            instance_name: self.instance_name.to_string(),
+            action_digest: Some(action_digest.clone()),
+            digest_function: self.digest_function().await?.into(),
+            ..Default::default()
+        };
+        match ActionCacheClient::new(self.channel.clone())
+            .get_action_result(self.request(request))
+            .await
+        {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status) if status.code() == Code::NotFound => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Stores the result of an action in the action cache, returning what the cache stored.
+    pub(crate) async fn update_action_result(
+        &self,
+        action_digest: &Digest,
+        action_result: reapi::ActionResult,
+    ) -> Result<reapi::ActionResult, Status> {
+        let request = reapi::UpdateActionResultRequest {
+            instance_name: self.instance_name.to_string(),
+            action_digest: Some(action_digest.clone()),
+            action_result: Some(action_result),
+            digest_function: self.digest_function().await?.into(),
+            ..Default::default()
+        };
+        let response = ActionCacheClient::new(self.channel.clone())
+            .update_action_result(self.request(request))
+            .await?;
+        Ok(response.into_inner())
+    }
+
+    /// Executes an action, whose `Action` message and inputs must already be in the CAS, and waits
+    /// for it to finish.
+    ///
+    /// This fails if the service fails to run the action, but not if the action itself fails: then
+    /// the response's result has the action's nonzero exit code.
+    pub(crate) async fn execute(
+        &self,
+        action_digest: &Digest,
+        skip_cache_lookup: bool,
+    ) -> Result<reapi::ExecuteResponse, Status> {
+        let mut client = ExecutionClient::new(self.channel.clone());
+        let request = reapi::ExecuteRequest {
+            instance_name: self.instance_name.to_string(),
+            skip_cache_lookup,
+            action_digest: Some(action_digest.clone()),
+            digest_function: self.digest_function().await?.into(),
+            ..Default::default()
+        };
+        let mut operations = client.execute(self.request(request)).await?.into_inner();
+        let mut operation_name = None;
+        loop {
+            let mut updated = false;
+            while let Some(operation) = operations.message().await? {
+                if operation.done {
+                    return execute_response(operation);
+                }
+                updated = true;
+                operation_name = Some(operation.name);
+            }
+            // The stream ended before the operation did, as servers may do, so wait for it again.
+            let name = match &operation_name {
+                Some(name) if updated => name.clone(),
+                _ => {
+                    return Err(Status::unavailable(
+                        "execution stream ended without updating its operation",
+                    ));
+                }
+            };
+            let request = reapi::WaitExecutionRequest { name };
+            operations = client
+                .wait_execution(self.request(request))
+                .await?
+                .into_inner();
+        }
+    }
+
+    fn cas(&self) -> ContentAddressableStorageClient<Channel> {
+        ContentAddressableStorageClient::new(self.channel.clone())
+    }
+
+    fn byte_stream(&self) -> ByteStreamClient<Channel> {
+        ByteStreamClient::new(self.channel.clone())
+    }
+
+    /// A request carrying `message`, and metadata that describes razel to the server.
+    fn request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request
+            .metadata_mut()
+            .insert_bin(REQUEST_METADATA_KEY, self.request_metadata.clone());
+        request
+    }
+
+    /// The ByteStream resource name that reads a blob:
+    /// `{instance_name}/blobs/{digest_function/}{hash}/{size}`.
+    fn blob_resource_name(&self, function: DigestFunction, digest: &Digest) -> String {
+        let mut name = self.resource_name_prefix();
+        push_blob_path(&mut name, function, digest);
+        name
+    }
+
+    /// A ByteStream resource name that writes a blob:
+    /// `{instance_name}/uploads/{uuid}/blobs/{digest_function/}{hash}/{size}`.
+    fn upload_resource_name(&self, function: DigestFunction, digest: &Digest) -> String {
+        let mut name = self.resource_name_prefix();
+        name.push_str("uploads/");
+        name.push_str(&uuid::Uuid::new_v4().to_string());
+        name.push('/');
+        push_blob_path(&mut name, function, digest);
+        name
+    }
+
+    fn resource_name_prefix(&self) -> String {
+        if self.instance_name.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.instance_name)
+        }
+    }
+}
+
+/// Appends `blobs/{digest_function/}{hash}/{size}` to a resource name.
+fn push_blob_path(name: &mut String, function: DigestFunction, digest: &Digest) {
+    name.push_str("blobs/");
+    // REAPI requires leaving out the functions that predate this component of resource names,
+    // which servers tell apart by the lengths of their hashes.
+    if !matches!(
+        function,
+        DigestFunction::Md5
+            | DigestFunction::Murmur3
+            | DigestFunction::Sha1
+            | DigestFunction::Sha256
+            | DigestFunction::Sha384
+            | DigestFunction::Sha512
+            | DigestFunction::Vso
+    ) {
+        name.push_str(&digest::name(function).to_ascii_lowercase());
+        name.push('/');
+    }
+    name.push_str(&digest.hash);
+    name.push('/');
+    name.push_str(&digest.size_bytes.to_string());
+}
+
+/// The digest functions that a server with `capabilities` supports for both its CAS and, if it
+/// executes actions, its executor, in the order it lists them.
+fn server_digest_functions(capabilities: &reapi::ServerCapabilities) -> Vec<DigestFunction> {
+    let mut functions = capabilities
+        .cache_capabilities
+        .iter()
+        .flat_map(|cache| &cache.digest_functions)
+        .filter_map(|value| DigestFunction::try_from(*value).ok())
+        .filter(|function| *function != DigestFunction::Unknown)
+        .collect::<Vec<_>>();
+    if let Some(execution) = capabilities
+        .execution_capabilities
+        .as_ref()
+        .filter(|execution| execution.exec_enabled)
+    {
+        // Servers that predate the list name one function.
+        let executable = if execution.digest_functions.is_empty() {
+            std::slice::from_ref(&execution.digest_function)
+        } else {
+            execution.digest_functions.as_slice()
+        };
+        functions.retain(|function| executable.contains(&(*function as i32)));
+    }
+    functions
+}
+
+/// The digest function to use with a server that has `capabilities`: `requested` if the server
+/// supports it, or else the first of [`PREFERRED`] that it supports.
+fn choose_digest_function(
+    capabilities: &reapi::ServerCapabilities,
+    requested: Option<DigestFunction>,
+) -> Result<DigestFunction, Status> {
+    let supported = server_digest_functions(capabilities);
+    let supported_names = if supported.is_empty() {
+        "none".to_owned()
+    } else {
+        digest::names(supported.iter().copied())
+    };
+    match requested {
+        Some(function) if !SUPPORTED.contains(&function) => Err(Status::unimplemented(
+            digest::Unsupported(function).to_string(),
+        )),
+        Some(function) if supported.contains(&function) => Ok(function),
+        Some(function) => Err(Status::failed_precondition(format!(
+            "the remote service doesn't support {} digests, which --digest_function asks for: \
+             it supports {supported_names}",
+            digest::name(function)
+        ))),
+        None => PREFERRED
+            .into_iter()
+            .find(|function| supported.contains(function))
+            .ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "the remote service supports none of the digest functions that razel chooses \
+                     by itself ({}): it supports {supported_names}. Choose one with \
+                     --digest_function",
+                    digest::names(PREFERRED)
+                ))
+            }),
+    }
+}
+
+/// The endpoint that a URI like those of Bazel's `--remote_executor` names.
+fn endpoint(target: &str) -> anyhow::Result<Endpoint> {
+    use anyhow::Context;
+
+    let (tls, authority) = if let Some(authority) = target.strip_prefix("grpc://") {
+        (false, authority)
+    } else if let Some(authority) = target.strip_prefix("grpcs://") {
+        (true, authority)
+    } else if target.contains("://") || target.starts_with("unix:") {
+        anyhow::bail!(
+            "remote endpoint `{target}` is not supported: use `grpc://` or `grpcs://` URIs"
+        );
+    } else {
+        // Like Bazel, a URI without a scheme uses TLS.
+        (true, target)
+    };
+    let uri = format!("{}://{authority}", if tls { "https" } else { "http" });
+    let endpoint = Endpoint::from_shared(uri)
+        .with_context(|| format!("invalid remote endpoint `{target}`"))?;
+    if tls {
+        install_tls_cryptography()?;
+        return endpoint
+            .tls_config(ClientTlsConfig::new().with_native_roots())
+            .with_context(|| format!("failed to configure TLS for remote endpoint `{target}`"));
+    }
+    Ok(endpoint)
+}
+
+/// Makes [Graviola] the cryptography of rustls, which tonic uses for TLS, unless the process has
+/// chosen some already.
+///
+/// tonic can only build in C-based cryptography (AWS-LC or *ring*), which needs a C toolchain to
+/// build razel. Graviola is written in Rust, and its assembly in Rust's inline assembly, so razel
+/// builds with only a Rust toolchain, and links no C library. tonic uses whatever cryptography the
+/// process installs for rustls. Graviola needs a CPU from about 2013 or later: on x86-64 with AES,
+/// AVX2, ADX, BMI and PCLMULQDQ, and on AArch64 with AES, NEON, PMULL and SHA-2.
+///
+/// [Graviola]: https://github.com/ctz/graviola
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn install_tls_cryptography() -> anyhow::Result<()> {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // This fails only if the process has chosen its cryptography already, which then serves.
+        let _ = rustls_graviola::default_provider().install_default();
+    });
+    Ok(())
+}
+
+/// Graviola, razel's cryptography for TLS, supports only x86-64 and AArch64.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn install_tls_cryptography() -> anyhow::Result<()> {
+    anyhow::bail!("razel supports TLS (`grpcs://`) only on x86-64 and AArch64: use `grpc://`")
+}
+
+/// The `ExecuteResponse` of a finished execution operation.
+fn execute_response(operation: Operation) -> Result<reapi::ExecuteResponse, Status> {
+    let response = match operation.result {
+        Some(operation::Result::Response(response))
+            if response.type_url == EXECUTE_RESPONSE_TYPE_URL =>
+        {
+            reapi::ExecuteResponse::decode(response.value.as_slice()).map_err(|error| {
+                Status::internal(format!("invalid ExecuteResponse from server: {error}"))
+            })?
+        }
+        Some(operation::Result::Response(response)) => {
+            return Err(Status::internal(format!(
+                "execution operation has a response of unexpected type `{}`",
+                response.type_url
+            )));
+        }
+        Some(operation::Result::Error(status)) => return Err(rpc_status(status)),
+        None => {
+            return Err(Status::internal(
+                "execution operation finished without a result",
+            ));
+        }
+    };
+    match response.status.clone() {
+        Some(status) if status.code != Code::Ok as i32 => Err(rpc_status(status)),
+        _ => Ok(response),
+    }
+}
+
+/// The `Status` that a `google.rpc.Status` message describes, keeping its details.
+fn rpc_status(status: rpc::Status) -> Status {
+    let details = Bytes::from(status.encode_to_vec());
+    Status::with_details(Code::from(status.code), status.message, details)
+}
+
+/// Checks that a blob's contents, as they arrive, match its digest.
+struct Verifier {
+    expected: Digest,
+    expected_size: u64,
+    hasher: Hasher,
+}
+
+impl Verifier {
+    fn new(function: DigestFunction, expected: &Digest) -> Result<Self, Status> {
+        let Ok(expected_size) = u64::try_from(expected.size_bytes) else {
+            return Err(Status::invalid_argument(format!(
+                "digest {} has a negative size",
+                digest::display(expected)
+            )));
+        };
+        let hasher = Hasher::new(function, expected_size)
+            .map_err(|error| Status::unimplemented(error.to_string()))?;
+        Ok(Self {
+            expected: expected.clone(),
+            expected_size,
+            hasher,
+        })
+    }
+
+    fn update(&mut self, data: &[u8]) -> Result<(), Status> {
+        self.hasher.update(data);
+        if self.hasher.size() > self.expected_size {
+            return Err(self.mismatch());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), Status> {
+        let mismatch = self.mismatch();
+        if self.hasher.finish().as_ref() == Some(&self.expected) {
+            Ok(())
+        } else {
+            Err(mismatch)
+        }
+    }
+
+    fn mismatch(&self) -> Status {
+        Status::data_loss(format!(
+            "contents of blob {} from the CAS don't match its digest",
+            digest::display(&self.expected)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rbe::testing::{self, digest};
+
+    fn sha256(data: &[u8]) -> Digest {
+        digest(DigestFunction::Sha256, data)
+    }
+
+    /// Capabilities of a server whose CAS supports `cache`, and whose executor, if `execution` is
+    /// given, supports those functions.
+    fn capabilities(
+        cache: &[DigestFunction],
+        execution: Option<(DigestFunction, &[DigestFunction])>,
+    ) -> reapi::ServerCapabilities {
+        let values = |functions: &[DigestFunction]| {
+            functions
+                .iter()
+                .map(|function| *function as i32)
+                .collect::<Vec<_>>()
+        };
+        reapi::ServerCapabilities {
+            cache_capabilities: Some(reapi::CacheCapabilities {
+                digest_functions: values(cache),
+                ..Default::default()
+            }),
+            execution_capabilities: execution.map(|(legacy, functions)| {
+                reapi::ExecutionCapabilities {
+                    digest_function: legacy as i32,
+                    digest_functions: values(functions),
+                    exec_enabled: true,
+                    ..Default::default()
+                }
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn chooses_the_most_preferred_function_that_the_server_supports() {
+        use DigestFunction::*;
+        let choose = |capabilities: &reapi::ServerCapabilities| {
+            choose_digest_function(capabilities, None).map_err(|status| status.code())
+        };
+        // Whatever the server's order.
+        assert_eq!(choose(&capabilities(&[Sha256, Blake3], None)), Ok(Blake3));
+        assert_eq!(
+            choose(&capabilities(&[Md5, Sha256, Sha1], None)),
+            Ok(Sha256)
+        );
+        assert_eq!(choose(&capabilities(&[Sha384, Sha512], None)), Ok(Sha512));
+        // Only functions that both the CAS and the executor support.
+        assert_eq!(
+            choose(&capabilities(&[Sha256, Blake3], Some((Sha256, &[Sha256])))),
+            Ok(Sha256)
+        );
+        assert_eq!(
+            choose(&capabilities(
+                &[Sha256, Blake3],
+                Some((Sha256, &[Sha256, Blake3]))
+            )),
+            Ok(Blake3)
+        );
+        // An executor that predates the list of functions names one.
+        assert_eq!(
+            choose(&capabilities(&[Sha256, Blake3], Some((Sha256, &[])))),
+            Ok(Sha256)
+        );
+
+        // Razel doesn't choose insecure functions by itself, nor ones it can't compute.
+        for cache in [
+            &[Md5, Sha1][..],
+            &[Murmur3, Gitsha1],
+            &[Sha256tree, Vso],
+            &[],
+        ] {
+            let error = choose_digest_function(&capabilities(cache, None), None).unwrap_err();
+            assert_eq!(error.code(), Code::FailedPrecondition);
+            assert!(error.message().contains("--digest_function"), "{error}");
+        }
+        let error =
+            choose_digest_function(&capabilities(&[Blake3], Some((Sha256, &[Sha256]))), None)
+                .unwrap_err();
+        assert!(error.message().contains("it supports none"), "{error}");
+    }
+
+    #[test]
+    fn uses_the_requested_function_if_the_server_supports_it() {
+        use DigestFunction::*;
+        let server = capabilities(&[Sha256, Blake3, Md5, Sha256tree], None);
+        for function in [Sha256, Md5, Blake3] {
+            assert_eq!(
+                choose_digest_function(&server, Some(function)).unwrap(),
+                function
+            );
+        }
+        let error = choose_digest_function(&server, Some(Sha1)).unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(
+            error.message().contains("doesn't support SHA1 digests")
+                && error
+                    .message()
+                    .contains("it supports SHA256, BLAKE3, MD5, SHA256TREE"),
+            "{error}"
+        );
+        // Even if the server supports it.
+        let error = choose_digest_function(&server, Some(Sha256tree)).unwrap_err();
+        assert_eq!(error.code(), Code::Unimplemented);
+    }
+
+    #[test]
+    fn endpoints_follow_bazel_schemes() {
+        let uri = |target| endpoint(target).map(|endpoint| endpoint.uri().to_string());
+        assert_eq!(
+            uri("grpc://localhost:8980").unwrap(),
+            "http://localhost:8980/"
+        );
+        assert_eq!(
+            uri("grpcs://remote.example.com").unwrap(),
+            "https://remote.example.com/"
+        );
+        assert_eq!(
+            uri("remote.example.com:443").unwrap(),
+            "https://remote.example.com:443/"
+        );
+        for target in [
+            "http://localhost:8080",
+            "unix:/tmp/socket",
+            "unix:///tmp/socket",
+        ] {
+            assert!(uri(target).is_err(), "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_names_include_the_instance_name() {
+        let digest = sha256(b"hello");
+        let sha256 = DigestFunction::Sha256;
+        let client = RemoteClient::connect_lazy("grpc://localhost:1", "").unwrap();
+        assert_eq!(
+            client.blob_resource_name(sha256, &digest),
+            format!("blobs/{}/5", digest.hash)
+        );
+        let client = RemoteClient::connect_lazy("grpc://localhost:1", "a/b").unwrap();
+        assert_eq!(
+            client.blob_resource_name(sha256, &digest),
+            format!("a/b/blobs/{}/5", digest.hash)
+        );
+        let upload = client.upload_resource_name(sha256, &digest);
+        let uuid = upload
+            .strip_prefix("a/b/uploads/")
+            .and_then(|rest| rest.strip_suffix(&format!("/blobs/{}/5", digest.hash)))
+            .unwrap();
+        assert!(uuid::Uuid::parse_str(uuid).is_ok(), "{upload}");
+    }
+
+    #[test]
+    fn resource_names_name_newer_digest_functions() {
+        use DigestFunction::*;
+        let digest = Digest {
+            hash: "abc".to_owned(),
+            size_bytes: 5,
+        };
+        let path = |function| {
+            let mut name = String::new();
+            push_blob_path(&mut name, function, &digest);
+            name
+        };
+        for function in [Md5, Murmur3, Sha1, Sha256, Sha384, Sha512, Vso] {
+            assert_eq!(path(function), "blobs/abc/5", "{function:?}");
+        }
+        assert_eq!(path(Blake3), "blobs/blake3/abc/5");
+        assert_eq!(path(Gitsha1), "blobs/gitsha1/abc/5");
+        assert_eq!(path(Sha256tree), "blobs/sha256tree/abc/5");
+    }
+
+    #[tokio::test]
+    async fn capabilities_describe_the_cache_and_executor() {
+        let client = testing::client();
+        let capabilities = client.capabilities().await.unwrap();
+        let mut functions = server_digest_functions(capabilities);
+        functions
+            .sort_by_key(|function| super::digest::PREFERRED.iter().position(|f| f == function));
+        assert_eq!(functions, testing::DIGEST_FUNCTIONS);
+        assert!(
+            capabilities
+                .execution_capabilities
+                .as_ref()
+                .unwrap()
+                .exec_enabled
+        );
+        assert!(client.max_batch_total_size().await.unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn clients_negotiate_digest_functions_with_the_test_service() {
+        assert_eq!(
+            testing::client().digest_function().await.unwrap(),
+            super::digest::DEFAULT
+        );
+        for (client, function) in testing::clients() {
+            assert_eq!(client.digest_function().await.unwrap(), function);
+            // Clones share the choice.
+            assert_eq!(client.clone().digest_function().await.unwrap(), function);
+            assert_eq!(
+                client.digest_of(b"hello").await.unwrap(),
+                digest(function, b"hello")
+            );
+        }
+        let client = testing::client().with_digest_function(DigestFunction::Sha512);
+        assert_eq!(
+            client.digest_function().await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+        let error = client.find_missing_blobs([]).await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn digest_functions_have_separate_blobs() {
+        let data = Bytes::from_static(b"digest_functions_have_separate_blobs");
+        let blake3 = testing::client().with_digest_function(DigestFunction::Blake3);
+        let sha256 = testing::client().with_digest_function(DigestFunction::Sha256);
+        let blake3_digest = blake3.digest_of(&data).await.unwrap();
+        blake3
+            .upload_blobs([(blake3_digest.clone(), data.clone())])
+            .await
+            .unwrap();
+        // Uploading the contents under BLAKE3 doesn't upload them under SHA-256.
+        let sha256_digest = sha256.digest_of(&data).await.unwrap();
+        assert_eq!(
+            sha256
+                .find_missing_blobs([sha256_digest.clone()])
+                .await
+                .unwrap(),
+            [sha256_digest]
+        );
+        assert_eq!(blake3.read_blob(&blake3_digest).await.unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn blobs_round_trip_through_batches() {
+        for (client, function) in testing::clients() {
+            let blobs = [
+                &b"blobs_round_trip_through_batches: one"[..],
+                b"blobs_round_trip_through_batches: two",
+            ]
+            .map(|data| (digest(function, data), Bytes::from_static(data)));
+            let digests = blobs.iter().map(|(digest, _)| digest.clone());
+
+            assert_eq!(
+                client
+                    .find_missing_blobs(digests.clone())
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+            client.batch_update_blobs(blobs.clone()).await.unwrap();
+            assert!(
+                client
+                    .find_missing_blobs(digests.clone())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let mut read = client.batch_read_blobs(digests).await.unwrap();
+            read.sort_by(|left, right| left.0.hash.cmp(&right.0.hash));
+            let mut expected = blobs.to_vec();
+            expected.sort_by(|left, right| left.0.hash.cmp(&right.0.hash));
+            for ((digest, data), (expected_digest, expected_data)) in read.into_iter().zip(expected)
+            {
+                assert_eq!(digest, expected_digest);
+                assert_eq!(data.unwrap(), expected_data);
+            }
+            for (digest, data) in blobs {
+                assert_eq!(client.read_blob(&digest).await.unwrap(), data);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_blobs_round_trip_through_byte_stream() {
+        // Larger than a batch, and than a write request.
+        let data = Bytes::from(
+            (0..3 * DEFAULT_MAX_BATCH_TOTAL_SIZE / 2)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        for (client, function) in testing::clients() {
+            let digest = digest(function, &data);
+            client
+                .upload_blobs([(digest.clone(), data.clone())])
+                .await
+                .unwrap();
+            assert!(
+                client
+                    .find_missing_blobs([digest.clone()])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(client.read_blob(&digest).await.unwrap(), data);
+            // Writing it again finds it already there.
+            client.write_blob(&digest, data.clone()).await.unwrap();
+
+            let chunks = client
+                .read_blob_stream(&digest)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert!(chunks.len() > 1);
+            assert_eq!(chunks.concat(), data);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_blobs_batches_many_small_blobs() {
+        for (client, function) in testing::clients() {
+            let blobs = (0..100)
+                .map(|index| {
+                    let data = Bytes::from(format!(
+                        "upload_blobs_batches_many_small_blobs {index} {}",
+                        "x".repeat(4096)
+                    ));
+                    (digest(function, &data), data)
+                })
+                .collect::<Vec<_>>();
+            client.upload_blobs(blobs.clone()).await.unwrap();
+            assert!(
+                client
+                    .find_missing_blobs(blobs.iter().map(|(digest, _)| digest.clone()))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            for (digest, data) in blobs {
+                assert_eq!(client.read_blob(&digest).await.unwrap(), data);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_blob_needs_no_request() {
+        // No server listens here, so any request would fail.
+        let client = RemoteClient::connect_lazy("grpc://127.0.0.1:1", "").unwrap();
+        // As if the client had chosen its digest function.
+        client.digest_function.set(DigestFunction::Blake3).unwrap();
+        let empty = digest(DigestFunction::Blake3, b"");
+        assert!(client.read_blob(&empty).await.unwrap().is_empty());
+        client.upload_blobs([(empty, Bytes::new())]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_check_contents_against_digests() {
+        for (client, function) in testing::clients() {
+            let data = Bytes::from_static(b"reads_check_contents_against_digests");
+            let digest = digest(function, &data);
+            client
+                .upload_blobs([(digest.clone(), data.clone())])
+                .await
+                .unwrap();
+
+            let missing = super::digest::digest_of(
+                function,
+                b"reads_check_contents_against_digests: missing",
+            )
+            .unwrap();
+            let Err(error) = client.read_blob_stream(&missing).await else {
+                panic!("streamed a blob missing from the CAS");
+            };
+            assert_eq!(error.code(), Code::NotFound);
+            assert_eq!(
+                client.read_blob(&missing).await.unwrap_err().code(),
+                Code::NotFound
+            );
+
+            let wrong_empty = Digest {
+                hash: digest.hash.clone(),
+                size_bytes: 0,
+            };
+            assert_eq!(
+                client.read_blob(&wrong_empty).await.unwrap_err().code(),
+                Code::DataLoss
+            );
+            let negative = Digest {
+                hash: digest.hash.clone(),
+                size_bytes: -1,
+            };
+            assert_eq!(
+                client.read_blob(&negative).await.unwrap_err().code(),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                client
+                    .write_blob(&digest, data.slice(1..))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_checks_sizes_and_hashes() {
+        for function in SUPPORTED {
+            let expected = digest(function, b"contents");
+            let verify = |chunks: &[&[u8]]| {
+                let mut verifier = Verifier::new(function, &expected)?;
+                for chunk in chunks {
+                    verifier.update(chunk)?;
+                }
+                verifier.finish()
+            };
+            verify(&[b"contents"]).unwrap();
+            verify(&[b"con", b"", b"tents"]).unwrap();
+            for chunks in [&[&b"content"[..]][..], &[b"contents", b"!"], &[b"CONTENTS"]] {
+                assert_eq!(
+                    verify(chunks).unwrap_err().code(),
+                    Code::DataLoss,
+                    "{function:?}"
+                );
+            }
+        }
+        let Err(error) = Verifier::new(DigestFunction::Vso, &sha256(b"")) else {
+            panic!("verified a digest function that razel can't compute");
+        };
+        assert_eq!(error.code(), Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn test_service_rejects_contents_that_dont_match_digests() {
+        // So tests catch razel uploading wrong digests, as production services would.
+        for (client, function) in testing::clients() {
+            let digest = digest(
+                function,
+                b"test_service_rejects_contents_that_dont_match_digests",
+            );
+            let wrong =
+                Bytes::from_static(b"TEST_SERVICE_REJECTS_CONTENTS_THAT_DONT_MATCH_DIGESTS");
+            assert!(
+                client
+                    .batch_update_blobs([(digest.clone(), wrong.clone())])
+                    .await
+                    .is_err(),
+                "{function:?}"
+            );
+            assert!(
+                client.write_blob(&digest, wrong).await.is_err(),
+                "{function:?}"
+            );
+            assert_eq!(
+                client.find_missing_blobs([digest.clone()]).await.unwrap(),
+                [digest]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn action_results_round_trip_through_the_action_cache() {
+        for (client, function) in testing::clients() {
+            let action_digest = digest(
+                function,
+                b"action_results_round_trip_through_the_action_cache",
+            );
+            assert_eq!(
+                client.get_action_result(&action_digest).await.unwrap(),
+                None
+            );
+
+            let stdout = Bytes::from_static(b"cached output");
+            let stdout_digest = digest(function, &stdout);
+            client
+                .upload_blobs([(stdout_digest.clone(), stdout)])
+                .await
+                .unwrap();
+            let result = reapi::ActionResult {
+                exit_code: 3,
+                stdout_digest: Some(stdout_digest),
+                ..Default::default()
+            };
+            client
+                .update_action_result(&action_digest, result.clone())
+                .await
+                .unwrap();
+            let cached = client
+                .get_action_result(&action_digest)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.exit_code, result.exit_code);
+            assert_eq!(cached.stdout_digest, result.stdout_digest);
+        }
+    }
+
+    /// Uploads an action that runs `script` with the shell, and its inputs, returning its digest.
+    #[cfg(unix)]
+    async fn upload_shell_action(
+        client: &RemoteClient,
+        script: &str,
+        inputs: &[(&str, &[u8])],
+        output_paths: &[&str],
+    ) -> Digest {
+        use crate::rbe::tree::TreeBuilder;
+
+        let function = client.digest_function().await.unwrap();
+        let mut blobs = Vec::new();
+        let mut tree = TreeBuilder::default();
+        for (path, contents) in inputs {
+            let digest = digest(function, contents);
+            tree.add_file(path, digest.clone(), false).unwrap();
+            blobs.push((digest, Bytes::copy_from_slice(contents)));
+        }
+        let tree = tree.build(function).unwrap();
+        blobs.extend(tree.directories);
+
+        let command = reapi::Command {
+            arguments: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            output_paths: output_paths.iter().map(|path| (*path).to_owned()).collect(),
+            ..Default::default()
+        };
+        let command = Bytes::from(command.encode_to_vec());
+        let command_digest = digest(function, &command);
+        let action = reapi::Action {
+            command_digest: Some(command_digest.clone()),
+            input_root_digest: Some(tree.root),
+            ..Default::default()
+        };
+        let action = Bytes::from(action.encode_to_vec());
+        let action_digest = digest(function, &action);
+        blobs.extend([(command_digest, command), (action_digest.clone(), action)]);
+        client.upload_blobs(blobs).await.unwrap();
+        action_digest
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn actions_execute_remotely() {
+        for (client, function) in testing::clients() {
+            actions_execute_remotely_with(client, function).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn actions_execute_remotely_with(client: RemoteClient, function: DigestFunction) {
+        let action_digest = upload_shell_action(
+            &client,
+            "tr a-z A-Z < input/greeting.txt > out.txt",
+            &[("input/greeting.txt", b"actions_execute_remotely")],
+            &["out.txt"],
+        )
+        .await;
+
+        let response = client.execute(&action_digest, true).await.unwrap();
+        let result = response.result.unwrap();
+        assert_eq!(result.exit_code, 0);
+        let [output] = result.output_files.as_slice() else {
+            panic!("expected one output file: {:?}", result.output_files);
+        };
+        assert_eq!(output.path, "out.txt");
+        // The service digests outputs with the action's digest function.
+        assert_eq!(
+            output.digest,
+            Some(digest(function, b"ACTIONS_EXECUTE_REMOTELY"))
+        );
+        assert_eq!(
+            client
+                .read_blob(output.digest.as_ref().unwrap())
+                .await
+                .unwrap(),
+            "ACTIONS_EXECUTE_REMOTELY"
+        );
+
+        // The worker caches the result, so executing the action again finds it.
+        let cached = client.execute(&action_digest, false).await.unwrap();
+        assert!(cached.cached_result);
+        assert_eq!(cached.result.unwrap().output_files, result.output_files);
+        assert!(
+            client
+                .get_action_result(&action_digest)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_actions_report_their_exit_code() {
+        let client = testing::client();
+        let action_digest = upload_shell_action(
+            &client,
+            "echo failing_actions_report_their_exit_code >&2; exit 7",
+            &[],
+            &[],
+        )
+        .await;
+        let result = client
+            .execute(&action_digest, true)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(result.exit_code, 7);
+        assert_eq!(
+            client
+                .read_blob(result.stderr_digest.as_ref().unwrap())
+                .await
+                .unwrap(),
+            "failing_actions_report_their_exit_code\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn executing_a_missing_action_fails() {
+        let client = testing::client();
+        let missing = client
+            .digest_of(b"executing_a_missing_action_fails")
+            .await
+            .unwrap();
+        let error = client.execute(&missing, true).await.unwrap_err();
+        assert!(
+            matches!(error.code(), Code::FailedPrecondition | Code::NotFound),
+            "{error}"
+        );
+    }
+}
