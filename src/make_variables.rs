@@ -157,18 +157,14 @@ pub(crate) struct LocationMap {
 }
 
 impl LocationMap {
-    /// Adds `files` to those of `label`.
+    /// Adds `files` to those of `label`. A file may be added more than once; location functions
+    /// give each path once.
     pub(crate) fn add(
         &mut self,
         label: CanonicalLabel<'static>,
         files: impl IntoIterator<Item = Artifact>,
     ) {
-        let entry = self.files.entry(label).or_default();
-        for file in files {
-            if !entry.contains(&file) {
-                entry.push(file);
-            }
-        }
+        self.files.entry(label).or_default().extend(files);
     }
 
     /// Applies location function `name` to `param`, a label whose package and repository mapping
@@ -330,6 +326,8 @@ mod tests {
                 Artifact::source(&label("a.txt")),
             ],
         );
+        // A file added again is still one file.
+        map.add(label("one"), [Artifact::source(&label("one.txt"))]);
         map.add(label("one"), [Artifact::source(&label("one.txt"))]);
         map.add(label("none"), []);
         let lookup = |name: &str, param: &str| {
