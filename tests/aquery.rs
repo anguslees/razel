@@ -412,3 +412,55 @@ fn incompatible_targets_have_no_actions_unless_requested() {
         );
     }
 }
+
+#[test]
+fn somepath_yields_the_actions_of_targets_on_the_path() {
+    let matching = |query: &str| {
+        let output = aquery(&["--include_commandline=false", query]);
+        actions(&output)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // Like Bazel's, the actions of the path's targets, from its start. Source files have none.
+    let path = [
+        "action 'Executing genrule @@//pkg'",
+        "action 'Generating @@//:generate'",
+    ];
+    assert_eq!(matching("somepath(//pkg, //:a.txt)"), path);
+    // The path to a tool goes through the exec configuration.
+    assert_eq!(
+        matching("somepath(//:generate, //:tool)"),
+        [
+            "action 'Generating @@//:generate'",
+            "action 'Executing genrule @@//:tool [for tool]'",
+        ]
+    );
+    assert!(matching("somepath(//pkg, //:long)").is_empty());
+
+    // Filters around somepath() filter its actions.
+    assert_eq!(
+        matching("mnemonic(Genrule, somepath(//pkg, //:a.txt))"),
+        path
+    );
+    assert_eq!(
+        matching("inputs('.*tool.sh', somepath(//pkg, //:a.txt))"),
+        ["action 'Generating @@//:generate'"]
+    );
+
+    // As for any other function, a filter can't be one of its arguments.
+    for query in [
+        "somepath(inputs('.*', //pkg), //:a.txt)",
+        "somepath(//pkg, inputs('.*', //:a.txt))",
+    ] {
+        let output = aquery(&[query]);
+        assert_eq!(output.status.code(), Some(1), "{query}");
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "Error: aquery filter functions (inputs, outputs, mnemonic) produce actions, and \
+                 therefore can't be the input of other function types: somepath\n{query}\n"
+            )
+        );
+    }
+}

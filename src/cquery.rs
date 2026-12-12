@@ -972,6 +972,11 @@ pub(crate) fn collect_target_patterns<'a>(expr: &Expr<'a>, patterns: &mut Vec<&'
                 collect_target_patterns(&argument.inner, patterns);
             }
         }
+        Expr::Function("somepath", args) => {
+            for argument in args {
+                collect_target_patterns(&argument.inner, patterns);
+            }
+        }
         // aquery's action filters take a regular expression, then the targets to filter.
         Expr::Function("inputs" | "outputs" | "mnemonic", args) => {
             if let Some(argument) = args.get(1) {
@@ -1183,6 +1188,24 @@ mod tests {
             }
         }
         labels
+    }
+
+    #[test]
+    fn the_universe_holds_the_patterns_of_every_target_expression() {
+        let patterns = |source| {
+            let expression = crate::query_syntax::parse(source).unwrap();
+            let mut patterns = Vec::new();
+            collect_target_patterns(&expression.inner, &mut patterns);
+            patterns.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        // Neither a depth, a configuration nor a filter's pattern is a target pattern.
+        assert_eq!(
+            patterns(
+                "somepath(//:a, deps(//:b, 2)) + config(//:c, target) \
+                 + inputs('//:x', somepath(//:d + //:e, let v = //:f in $v))"
+            ),
+            ["//:a", "//:b", "//:c", "//:d", "//:e", "//:f"]
+        );
     }
 
     #[tokio::test]

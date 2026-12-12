@@ -2,12 +2,10 @@ use crate::bazel::InvocationOptions;
 use crate::bazel::label::{CanonicalLabel, MAIN_REPO_ROOT};
 use crate::bazel::target::Target;
 use crate::query_engine::{
-    Dependencies, Order, QueryEnvironment, QueryResults, QueryTarget, Scope, failure, some_path,
-    sorted,
+    Dependencies, Order, QueryEnvironment, QueryResults, QueryTarget, Scope, failure,
 };
 use crate::query_syntax::{Expr, QuerySyntaxError};
 use crate::workspace::{ExpandedTarget, ExpandedTargetKind, Workspace};
-use chumsky::span::Spanned;
 use clap::ValueEnum;
 use futures::FutureExt;
 use futures::stream::StreamExt;
@@ -152,45 +150,6 @@ impl<'a> QueryEnvironment<'a> for LoadingEnvironment {
             let workspace = workspace.clone();
             async move { unconfigured_dependencies(&workspace, &target).await }.boxed()
         })
-    }
-
-    fn function(
-        &self,
-        scope: &Scope<'a, Self>,
-        name: &'a str,
-        args: &'a [Spanned<Expr<'a>>],
-        order: Order,
-    ) -> Option<QueryResults<'a, ExpandedTarget>> {
-        match name {
-            "somepath" => Some(self.eval_somepath(scope, args, order)),
-            _ => None,
-        }
-    }
-}
-
-impl LoadingEnvironment {
-    /// Evaluates `somepath(from, to)`: the targets on some path from a target of `from` to one of
-    /// `to`, or none if there is no such path.
-    fn eval_somepath<'a>(
-        &self,
-        scope: &Scope<'a, Self>,
-        args: &'a [Spanned<Expr<'a>>],
-        order: Order,
-    ) -> QueryResults<'a, ExpandedTarget> {
-        let [from, to] = args else {
-            return failure("somepath() expects two arguments");
-        };
-        let path = some_path(
-            scope.eval(&from.inner, Order::Any),
-            scope.eval(&to.inner, Order::Any),
-            |target: &ExpandedTarget| target.label.clone(),
-            self.dependencies(),
-        );
-        match order {
-            // From the start of the path to its end, as Bazel prints a top-level somepath().
-            Order::Any => path,
-            Order::Sorted => sorted(path),
-        }
     }
 }
 

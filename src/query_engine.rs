@@ -37,7 +37,7 @@ pub(crate) type Dependencies<'a, T> =
     Box<dyn Fn(T) -> BoxFuture<'a, anyhow::Result<Vec<T>>> + Send + 'a>;
 
 /// A result of a query: an unconfigured target for `query`, a configured one otherwise.
-pub(crate) trait QueryTarget: Clone + Send {
+pub(crate) trait QueryTarget: Clone + Send + Sync {
     /// What makes results the same, so that sets of them hold each once.
     type Key: Clone + Eq + Hash + Send;
 
@@ -61,8 +61,8 @@ pub(crate) trait QueryEnvironment<'a>: Clone + Send + 'a {
     /// Yields the targets that `pattern` matches, in `order`.
     fn pattern(&self, pattern: &'a str, order: Order) -> QueryResults<'a, Self::Target>;
 
-    /// The dependencies of targets, for `deps()`. Traversals keep the function until they end,
-    /// so it should not hold readers of shared streams.
+    /// The dependencies of targets, for `deps()` and `somepath()`. Traversals keep the function
+    /// until they end, so it should not hold readers of shared streams.
     fn dependencies(&self) -> Dependencies<'a, Self::Target>;
 
     /// Evaluates function `name`, if the command has it besides the shared ones.
@@ -100,6 +100,7 @@ impl<'a, E: QueryEnvironment<'a>> Scope<'a, E> {
         match expr {
             Expr::String(pattern) => self.env.pattern(pattern, order),
             Expr::Function("deps", args) => self.eval_deps(args, order),
+            Expr::Function("somepath", args) => self.eval_somepath(args, order),
             Expr::Function(name, args) => self
                 .env
                 .function(self, name, args, order)
@@ -187,6 +188,29 @@ impl<'a, E: QueryEnvironment<'a>> Scope<'a, E> {
         match order {
             Order::Any => targets,
             Order::Sorted => sorted(targets),
+        }
+    }
+
+    /// Evaluates `somepath(from, to)`: the targets on some path from a target of `from` to one of
+    /// `to`, or none if there is no such path.
+    fn eval_somepath(
+        &self,
+        args: &'a [Spanned<Expr<'a>>],
+        order: Order,
+    ) -> QueryResults<'a, E::Target> {
+        let [from, to] = args else {
+            return failure("somepath() expects two arguments");
+        };
+        let path = some_path(
+            self.eval(&from.inner, Order::Any),
+            self.eval(&to.inner, Order::Any),
+            E::Target::key,
+            self.env.dependencies(),
+        );
+        match order {
+            // From the start of the path to its end, as Bazel prints a top-level somepath().
+            Order::Any => path,
+            Order::Sorted => sorted(path),
         }
     }
 }
@@ -310,7 +334,7 @@ impl<T> Drop for PathStep<T> {
 /// so neither does the result. The path is a shortest one to its end, but a nearer end that is read
 /// later can lose to it. Until every end is read, the search keeps the path to every target it has
 /// reached; after that, only to the targets it has yet to visit.
-pub(crate) fn some_path<'a, T, K>(
+fn some_path<'a, T, K>(
     roots: BoxStream<'a, Result<T, String>>,
     ends: BoxStream<'a, Result<T, String>>,
     key: impl Fn(&T) -> K + Clone + Send + 'a,
@@ -516,9 +540,7 @@ fn merge_sorted<'a, T: QueryTarget + 'a>(
 }
 
 /// Yields `results` in sorted order. On failure, the results found before the error precede it.
-pub(crate) fn sorted<'a, T: QueryTarget + 'a>(
-    mut results: QueryResults<'a, T>,
-) -> QueryResults<'a, T> {
+fn sorted<'a, T: QueryTarget + 'a>(mut results: QueryResults<'a, T>) -> QueryResults<'a, T> {
     async_stream::stream! {
         let mut targets = Vec::new();
         let mut failure = None;
