@@ -239,6 +239,7 @@ impl Invocation {
             Commands::Run { target, .. } => ("run", vec![target.clone()]),
             Commands::Query(_) => ("query", Vec::new()),
             Commands::Cquery(_) => ("cquery", Vec::new()),
+            Commands::Aquery(_) => ("aquery", Vec::new()),
             Commands::Clean(_) => ("clean", Vec::new()),
             Commands::Shutdown(_) => ("shutdown", Vec::new()),
         };
@@ -756,6 +757,13 @@ fn first_environment_value(names: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// The command-line spelling of an output value.
+fn possible(output: impl ValueEnum) -> clap::builder::PossibleValue {
+    output
+        .to_possible_value()
+        .expect("outputs have command-line spellings")
+}
+
 fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
     let mut options = Vec::new();
     if matches.value_source("ignore_dev_dependency") == Some(ValueSource::CommandLine) {
@@ -775,13 +783,23 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
             options.push(format!("--{name}={}", path.display()));
         }
     }
+    // Each query command has the common query options and an output.
     let (subcommand, query, build) = match &cli.command {
         Commands::Version => ("version", None, None),
         Commands::Build { options, .. } => ("build", None, Some(options)),
         Commands::Test { options, .. } => ("test", None, Some(options)),
         Commands::Run { options, .. } => ("run", None, Some(options)),
-        Commands::Query(query) => ("query", Some(&query.query), None),
-        Commands::Cquery(cquery) => ("cquery", Some(&cquery.query), Some(&cquery.build)),
+        Commands::Query(query) => ("query", Some((&query.query, possible(query.output))), None),
+        Commands::Cquery(cquery) => (
+            "cquery",
+            Some((&cquery.query, possible(cquery.output))),
+            Some(&cquery.build),
+        ),
+        Commands::Aquery(aquery) => (
+            "aquery",
+            Some((&aquery.query, possible(aquery.output))),
+            Some(&aquery.build),
+        ),
         Commands::Clean(_) => ("clean", None, None),
         Commands::Shutdown(_) => ("shutdown", None, None),
     };
@@ -789,12 +807,9 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
         return options;
     };
     let explicit = |id| matches.value_source(id) == Some(ValueSource::CommandLine);
-    if let Some(query) = query {
+    if let Some((query, output)) = query {
         if explicit("output") {
-            options.push(format!(
-                "--output={}",
-                query.output.to_possible_value().unwrap().get_name()
-            ));
+            options.push(format!("--output={}", output.get_name()));
         }
         if explicit("query_file")
             && let Some(path) = &query.query_file
@@ -810,23 +825,29 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
             query.order_output.to_possible_value().unwrap().get_name()
         ));
     }
-    if let Commands::Clean(clean) = &cli.command {
-        for (id, negation, value) in [
+    // Booleans whose negations take no value. At most one of an option and its negation is set,
+    // because each overrides the other.
+    let booleans: Vec<(&str, &str, Option<bool>)> = match &cli.command {
+        Commands::Clean(clean) => vec![
             ("expunge", "noexpunge", clean.expunge),
             ("async", "noasync", clean.asynchronous),
-        ] {
-            // At most one of an option and its negation is set, because each overrides the other.
-            if explicit(id)
-                && let Some(enabled) = value
-            {
-                options.push(format!("--{}", if enabled { id } else { negation }));
-            } else if explicit(negation) {
-                options.push(format!("--{negation}"));
-            }
+        ],
+        Commands::Aquery(aquery) => aquery.aquery.booleans().collect(),
+        _ => Vec::new(),
+    };
+    for (id, negation, value) in booleans {
+        if explicit(id)
+            && let Some(enabled) = value
+        {
+            options.push(format!("--{}", if enabled { id } else { negation }));
+        } else if explicit(negation) {
+            options.push(format!("--{negation}"));
         }
-        if explicit("expunge_async") {
-            options.push("--expunge_async".to_owned());
-        }
+    }
+    if let Commands::Clean(_) = &cli.command
+        && explicit("expunge_async")
+    {
+        options.push("--expunge_async".to_owned());
     }
     if let Commands::Shutdown(shutdown) = &cli.command
         && explicit("iff_heap_size_greater_than")
@@ -1006,7 +1027,7 @@ mod tests {
             "--define=b=2",
             "--platforms=//:red",
         ];
-        for command in ["build", "test", "run", "cquery"] {
+        for command in ["build", "test", "run", "cquery", "aquery"] {
             let args = [&[command][..], &build_options, &["//:target"]].concat();
             assert_eq!(parsed_explicit_options(&args), expected, "{command}");
         }
@@ -1037,6 +1058,27 @@ mod tests {
             ["--order_output=no"]
         );
         assert!(parsed_explicit_options(&["query", "//:target"]).is_empty());
+
+        // aquery's booleans are canonical, and the last of each and its negation wins.
+        assert_eq!(
+            parsed_explicit_options(&[
+                "aquery",
+                "--output=commands",
+                "--include_commandline=no",
+                "--include_artifacts",
+                "--noinclude_artifacts",
+                "--noinclude_file_write_contents",
+                "--include_file_write_contents",
+                "//:target",
+            ]),
+            [
+                "--output=commands",
+                "--noinclude_commandline",
+                "--noinclude_artifacts",
+                "--include_file_write_contents",
+            ]
+        );
+        assert!(parsed_explicit_options(&["aquery", "//:target"]).is_empty());
     }
 
     #[test]
