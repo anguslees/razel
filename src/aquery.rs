@@ -331,37 +331,76 @@ struct Provided {
     executable: Option<Artifact>,
 }
 
-/// Why a configured target is incompatible with the target platform: the chain of dependencies
-/// from it to a target that is incompatible itself, and the constraints that the platform lacks.
-#[derive(Clone, Debug)]
+/// Why a configured target is incompatible with the target platform: it lacks constraints itself,
+/// or depends on an incompatible target. Each target links to its dependency's incompatibility
+/// rather than copying it, so a chain of N incompatible targets holds N links in all.
+#[derive(Debug)]
 struct Incompatible {
-    chain: Vec<(CanonicalLabel<'static>, ConfigurationKind)>,
-    unsatisfied: Vec<CanonicalLabel<'static>>,
+    label: CanonicalLabel<'static>,
+    configuration: ConfigurationKind,
+    reason: IncompatibleReason,
+}
+
+#[derive(Clone, Debug)]
+enum IncompatibleReason {
+    /// The constraint values of its `target_compatible_with` that the target platform lacks.
+    Unsatisfied(Arc<[CanonicalLabel<'static>]>),
+    /// The incompatible dependency that is responsible.
+    Dependency(Arc<Incompatible>),
 }
 
 impl Incompatible {
-    /// The incompatibility of `label`, which depends on the incompatible target.
-    fn through(&self, label: &CanonicalLabel<'static>, configuration: ConfigurationKind) -> Self {
-        let mut chain = Vec::with_capacity(self.chain.len() + 1);
-        chain.push((label.clone(), configuration));
-        chain.extend(self.chain.iter().cloned());
+    /// The incompatibility of `label`, which depends on the incompatible target `dependency`.
+    fn through(
+        dependency: Arc<Self>,
+        label: &CanonicalLabel<'static>,
+        configuration: ConfigurationKind,
+    ) -> Self {
         Self {
-            chain,
-            unsatisfied: self.unsatisfied.clone(),
+            label: label.clone(),
+            configuration,
+            reason: IncompatibleReason::Dependency(dependency),
+        }
+    }
+
+    /// The incompatibility of `label`, which is responsible in place of the target of `self`,
+    /// as a generated file is in place of its rule.
+    fn instead(&self, label: &CanonicalLabel<'static>, configuration: ConfigurationKind) -> Self {
+        Self {
+            label: label.clone(),
+            configuration,
+            reason: self.reason.clone(),
+        }
+    }
+
+    /// The targets from this one to the one that lacks constraints itself, and the constraints.
+    fn chain(&self) -> (Vec<&Self>, &[CanonicalLabel<'static>]) {
+        let mut chain = vec![self];
+        let mut next = self;
+        loop {
+            match &next.reason {
+                IncompatibleReason::Dependency(dependency) => {
+                    next = dependency;
+                    chain.push(next);
+                }
+                IncompatibleReason::Unsatisfied(constraints) => return (chain, constraints),
+            }
         }
     }
 
     /// The error for an incompatible target that was explicitly requested, as Bazel reports it.
     fn requested_error(&self, configurations: &Configurations) -> anyhow::Error {
+        let (chain, unsatisfied) = self.chain();
         let mut message = format!(
             "Target {} is incompatible and cannot be built, but was explicitly requested.\n\
              Dependency chain:",
-            self.chain[0].0
+            self.label
         );
-        for (label, configuration) in &self.chain {
-            let checksum = configurations.display(*configuration);
+        for target in chain {
+            let checksum = configurations.display(target.configuration);
             message.push_str(&format!(
-                "\n    {label} ({})",
+                "\n    {} ({})",
+                target.label,
                 &checksum[..checksum.len().min(6)]
             ));
         }
@@ -371,7 +410,7 @@ impl Incompatible {
         message.push_str(&format!(
             "   <-- target platform ({platform}) didn't satisfy constraint"
         ));
-        match &self.unsatisfied[..] {
+        match unsatisfied {
             [constraint] => message.push_str(&format!(" {constraint}")),
             constraints => message.push_str(&format!(
                 "s [{}]",
@@ -513,13 +552,10 @@ impl<'a> ActionAnalysis<'a> {
             // A generated file is incompatible as its rule is, and responsible in its place.
             Target::GeneratedFile(generated) => {
                 let rule = label.same_package_label(generated.generating_rule.clone());
-                return Ok(self.incompatibility(rule, configuration, path).await?.map(
-                    |incompatible| {
-                        let mut incompatible = Incompatible::clone(&incompatible);
-                        incompatible.chain[0] = (label.clone(), configuration);
-                        incompatible
-                    },
-                ));
+                return Ok(self
+                    .incompatibility(rule, configuration, path)
+                    .await?
+                    .map(|incompatible| incompatible.instead(label, configuration)));
             }
             Target::Rule(rule) => {
                 // Like Bazel, which doesn't check these rules' compatibility.
@@ -543,8 +579,9 @@ impl<'a> ActionAnalysis<'a> {
                     .await?
                 {
                     return Ok(Some(Incompatible {
-                        chain: vec![(label.clone(), configuration)],
-                        unsatisfied: incompatibility.unsatisfied,
+                        label: label.clone(),
+                        configuration,
+                        reason: IncompatibleReason::Unsatisfied(incompatibility.unsatisfied.into()),
                     }));
                 }
             }
@@ -556,7 +593,11 @@ impl<'a> ActionAnalysis<'a> {
                 .incompatibility(dependency.target.label, dependency.configuration, path)
                 .await?
             {
-                return Ok(Some(incompatible.through(label, configuration)));
+                return Ok(Some(Incompatible::through(
+                    incompatible,
+                    label,
+                    configuration,
+                )));
             }
         }
         Ok(None)
@@ -1224,15 +1265,19 @@ where
         compatibility: &compatibility,
     };
     // Like Bazel, fail before writing anything if a target that a pattern names explicitly is
-    // incompatible. Like the analysis of every target, this fails the build if it fails.
-    for pattern in &universe {
-        if let Some(incompatible) = requested_incompatibility(&workspace, actions, pattern)
-            .await
-            .map_err(QueryError::Analysis)?
-        {
-            return Err(QueryError::Analysis(
-                incompatible.requested_error(&configurations),
-            ));
+    // incompatible. Like the analysis of every target, this fails the build if it fails. Without
+    // a target platform every target is compatible, so this loads nothing, leaving evaluation
+    // lazy: `somepath()` may finish before a pattern that it doesn't need fails.
+    if configurations.target_platform().is_some() {
+        for pattern in &universe {
+            if let Some(incompatible) = requested_incompatibility(&workspace, actions, pattern)
+                .await
+                .map_err(QueryError::Analysis)?
+            {
+                return Err(QueryError::Analysis(
+                    incompatible.requested_error(&configurations),
+                ));
+            }
         }
     }
     let scope = Scope::new(ActionEnvironment {
@@ -1387,6 +1432,44 @@ mod tests {
         assert!(filters("deps(//:a + inputs('(', //:b))").is_ok());
         assert!(filters("somepath(deps(//:a), inputs('.*', //:b))").is_ok());
         assert!(filters("somepath(//:a, inputs('.*', //:b))").is_err());
+    }
+
+    #[test]
+    fn incompatibility_chains_share_their_links() {
+        let label =
+            |name: &str| CanonicalLabel::new(crate::bazel::label::MAIN_REPO, "", name.to_owned());
+        let root = Arc::new(Incompatible {
+            label: label("root"),
+            configuration: ConfigurationKind::Target,
+            reason: IncompatibleReason::Unsatisfied(vec![label("constraint")].into()),
+        });
+        // A long chain of dependents holds one link each, rather than a copy of the chain.
+        let mut chain = root.clone();
+        for index in 0..2000 {
+            chain = Arc::new(Incompatible::through(
+                chain,
+                &label(&format!("dependent{index}")),
+                ConfigurationKind::Target,
+            ));
+        }
+        assert_eq!(Arc::strong_count(&root), 2);
+        let (targets, unsatisfied) = chain.chain();
+        assert_eq!(targets.len(), 2001);
+        assert_eq!(targets[0].label.name(), "dependent1999");
+        assert_eq!(targets[2000].label.name(), "root");
+        assert_eq!(unsatisfied, [label("constraint")]);
+
+        // A generated file stands in for its rule at the start of the chain.
+        let file = root.instead(&label("file.txt"), ConfigurationKind::Target);
+        let (targets, unsatisfied) = file.chain();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.label.name())
+                .collect::<Vec<_>>(),
+            ["file.txt"]
+        );
+        assert_eq!(unsatisfied, [label("constraint")]);
     }
 
     #[test]

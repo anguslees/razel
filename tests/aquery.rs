@@ -359,11 +359,15 @@ fn invalid_options_and_missing_targets_exit_like_bazel() {
         assert_eq!(output.status.code(), Some(2), "{platform}");
         assert!(output.stdout.is_empty(), "{platform}");
     }
-    // A missing target fails analysis, so the build fails, even when only the check that named
-    // targets are compatible loads it.
+    // A missing target fails analysis, so the build fails, whether evaluation or, with a target
+    // platform, the check that named targets are compatible loads it first.
     for args in [
         &["//missing:target"][..],
         &["--platforms=//:red_platform", "//missing:target"],
+        &[
+            "--platforms=//:red_platform",
+            "somepath(//:tool, //:tool + //missing:target)",
+        ],
     ] {
         let output = aquery(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
@@ -373,6 +377,43 @@ fn invalid_options_and_missing_targets_exit_like_bazel() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn evaluation_stays_lazy_without_a_target_platform() {
+    // Without a target platform, nothing checks the named targets before evaluation, so
+    // somepath() finishes its path before reaching a pattern that would fail.
+    let output = aquery(&[
+        "--output=commands",
+        "somepath(//:tool, //:tool + //missing:target)",
+    ]);
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "/bin/bash -c '{SETUP}echo '\\''echo tool'\\'' > bazel-out/k8-fastbuild/bin/tool.sh'\n"
+        )
+    );
+}
+
+#[test]
+fn tool_aliases_name_the_tool_by_the_attribute_or_the_actual_target() {
+    // Like Bazel, a tool reached through aliases is named by the label in `tools` and by the
+    // target at the end of the chain, but not by an alias in the middle.
+    for target in ["//alias:uses_outer", "//alias:uses_tool"] {
+        let output = aquery(&["--output=commands", target]);
+        assert!(
+            stdout(&output).contains("; bazel-out/k8-opt-exec/bin/tool.sh > "),
+            "{target}: {}",
+            stdout(&output)
+        );
+    }
+    let output = aquery(&["//alias:uses_inner"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "Error: in cmd attribute of genrule rule @@//alias:uses_inner: label '@@//alias:inner' in \
+         $(location) expression is not a declared prerequisite of this rule\n"
+    );
 }
 
 #[test]
