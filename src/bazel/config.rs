@@ -45,6 +45,7 @@ pub struct BuildConfiguration {
     parent: Option<Arc<BuildConfiguration>>,
     options: BTreeMap<ConfigurationKey<'static>, Option<ConfigurationValue>>,
     checksum: OnceLock<String>,
+    mnemonic: OnceLock<String>,
 }
 
 impl BuildConfiguration {
@@ -58,6 +59,7 @@ impl BuildConfiguration {
                 .map(|(key, value)| (key, Some(value)))
                 .collect(),
             checksum: OnceLock::new(),
+            mnemonic: OnceLock::new(),
         }
     }
 
@@ -69,6 +71,7 @@ impl BuildConfiguration {
             parent: Some(self.clone()),
             options: overrides.into_iter().collect(),
             checksum: OnceLock::new(),
+            mnemonic: OnceLock::new(),
         }
     }
 
@@ -97,6 +100,35 @@ impl BuildConfiguration {
             self.get(&ConfigurationKey::BuildSetting(label.as_borrowed()))
                 .is_some_and(|actual| actual.matches(expected))
         })
+    }
+
+    /// The name of this configuration's output directory, such as `k8-fastbuild`, from its CPU
+    /// and compilation mode, as Bazel names it. Execution configurations end in `-exec`.
+    pub fn mnemonic(&self) -> &str {
+        self.mnemonic.get_or_init(|| {
+            let option = |name| self.native_option(name).unwrap_or_default();
+            let mut mnemonic = format!("{}-{}", option("cpu"), option("compilation_mode"));
+            if option("is_exec_configuration") == "true" {
+                mnemonic.push_str("-exec");
+            }
+            mnemonic
+        })
+    }
+
+    /// The value of native string option `name`, such as `compilation_mode`.
+    pub fn native_option<'s>(&'s self, name: &'s str) -> Option<&'s str> {
+        match self.get(&ConfigurationKey::Native(Cow::Borrowed(name)))? {
+            ConfigurationValue::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The value of `--define` variable `name`.
+    pub fn define<'s>(&'s self, name: &'s str) -> Option<&'s str> {
+        match self.get(&ConfigurationKey::Define(Cow::Borrowed(name)))? {
+            ConfigurationValue::String(value) => Some(value),
+            _ => None,
+        }
     }
 
     /// A short hash of the effective options. Configurations with the same effective options have
@@ -349,6 +381,38 @@ mod tests {
         assert_eq!(flat.checksum(), grandchild.checksum());
         assert_ne!(root.checksum(), child.checksum());
         assert_eq!(root.transition([]).checksum(), root.checksum());
+    }
+
+    #[test]
+    fn mnemonics_name_output_directories_like_bazel() {
+        let target = Arc::new(BuildConfiguration::new([
+            (
+                ConfigurationKey::Native("cpu".into()),
+                ConfigurationValue::String("k8".into()),
+            ),
+            (
+                ConfigurationKey::Native("compilation_mode".into()),
+                ConfigurationValue::String("fastbuild".into()),
+            ),
+            (
+                ConfigurationKey::Define("name".into()),
+                ConfigurationValue::String("value".into()),
+            ),
+        ]));
+        assert_eq!(target.mnemonic(), "k8-fastbuild");
+        let exec = target.transition([
+            (
+                ConfigurationKey::Native("compilation_mode".into()),
+                Some(ConfigurationValue::String("opt".into())),
+            ),
+            (
+                ConfigurationKey::Native("is_exec_configuration".into()),
+                Some(ConfigurationValue::String("true".into())),
+            ),
+        ]);
+        assert_eq!(exec.mnemonic(), "k8-opt-exec");
+        assert_eq!(exec.define("name"), Some("value"));
+        assert_eq!(exec.define("other"), None);
     }
 
     #[test]

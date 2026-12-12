@@ -166,11 +166,19 @@ impl Workspace {
         &self.invocation_options
     }
 
+    /// The path from the execution root of the directory where actions write their outputs.
+    /// Bazel names it after the product, as `bazel-out`; the workspace's `bazel-out` is just a
+    /// symlink to it. Razel doesn't have an output directory yet, so this placeholder keeps
+    /// Bazel's name, which every output path starts with.
+    pub fn output_path(&self) -> &str {
+        "bazel-out"
+    }
+
     pub async fn main_repo(&self) -> anyhow::Result<Arc<Repository<'static>>> {
         self.repository(&MAIN_REPO).await
     }
 
-    async fn repository<'a>(
+    pub(crate) async fn repository<'a>(
         &self,
         name: &CanonicalRepo<'a>,
     ) -> anyhow::Result<Arc<Repository<'static>>> {
@@ -254,10 +262,7 @@ impl Workspace {
         label: &CanonicalLabel<'_>,
     ) -> anyhow::Result<Option<LoadedTarget>> {
         let package = self
-            .load_package(PackageId::new(
-                label.repo.clone().into_owned(),
-                label.package().to_owned(),
-            ))
+            .load_package(PackageId::of_label(label).into_owned())
             .await
             .map_err(anyhow::Error::new)?;
         let Some(target) = package.target(label.name()) else {

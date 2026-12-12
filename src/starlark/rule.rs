@@ -619,6 +619,7 @@ fn make_attr<'v>(
         AttributeType::Output | AttributeType::OutputList => AttributeDependency::Output,
         AttributeType::Bool
         | AttributeType::Int
+        | AttributeType::Tristate
         | AttributeType::IntList
         | AttributeType::String
         | AttributeType::StringList
@@ -666,6 +667,7 @@ fn type_default(attribute_type: AttributeType) -> Option<DirectAttributeValue> {
     match attribute_type {
         AttributeType::Bool => Some(DirectAttributeValue::Bool(false)),
         AttributeType::Int => Some(DirectAttributeValue::Int(0)),
+        AttributeType::Tristate => Some(DirectAttributeValue::Int(-1)),
         AttributeType::IntList => Some(DirectAttributeValue::IntList(Vec::new())),
         AttributeType::String => Some(DirectAttributeValue::String(String::new())),
         AttributeType::StringList => Some(DirectAttributeValue::StringList(Vec::new())),
@@ -1196,7 +1198,18 @@ fn convert_direct(
     };
     match (attribute_type, value) {
         (AttributeType::Bool, RawValue::Bool(value)) => Ok(DirectAttributeValue::Bool(value)),
+        // Like Bazel, booleans may also be given as 0 or 1.
+        (AttributeType::Bool, RawValue::Int(value @ (0 | 1))) => {
+            Ok(DirectAttributeValue::Bool(value == 1))
+        }
         (AttributeType::Int, RawValue::Int(value)) => Ok(DirectAttributeValue::Int(value)),
+        // Like Bazel, tristates may also be given as booleans.
+        (AttributeType::Tristate, RawValue::Int(value @ -1..=1)) => {
+            Ok(DirectAttributeValue::Int(value))
+        }
+        (AttributeType::Tristate, RawValue::Bool(value)) => {
+            Ok(DirectAttributeValue::Int(value.into()))
+        }
         (AttributeType::IntList, RawValue::List(values)) => values
             .into_iter()
             .map(|value| match value {

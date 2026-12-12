@@ -1,0 +1,16 @@
+genrule(
+    name = "no_source",
+    outs = ["no_source.txt"],
+    cmd = "echo $< > $@",
+)
+
+genrule(
+    name = "undeclared",
+    outs = ["undeclared.txt"],
+    cmd = "echo $(location //:a.txt) > $@",
+)
+
+genrule(
+    name = "no_command",
+    outs = ["no_command.txt"],
+)

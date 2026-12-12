@@ -2,34 +2,41 @@ use crate::bazel::config::{
     BuildConfiguration, ConfigurationKey, ConfigurationKind, ConfigurationRequirements,
     ConfigurationValue,
 };
-use crate::bazel::label::{CanonicalLabel, MAIN_REPO_ROOT, Repo, TargetPatternKind};
+use crate::bazel::label::{
+    CanonicalLabel, CanonicalRepo, MAIN_REPO_ROOT, Repo, TargetPattern, TargetPatternKind,
+};
 use crate::bazel::rule::{
     AttributeDependency, AttributeSchema, AttributeTransition, AttributeValue, AttributeValuePart,
     ConditionMatch, DirectAttributeValue, Rule,
 };
 use crate::bazel::target::Target;
-use crate::query::QueryOutput;
-use crate::query_syntax::{Expr, SetOp};
-use crate::stream_tee::{StreamTee, StreamTeeExt};
+use crate::query::{QueryError, QueryOutput};
+use crate::query_engine::{
+    Dependencies, Order, QueryEnvironment, QueryResults, QueryTarget, Scope, failure,
+};
+use crate::query_syntax::Expr;
+use crate::stream_dispatch::Dispatch;
 use crate::workspace::{ExpandedTarget, ExpandedTargetKind, LoadedTarget, Workspace};
 use futures::FutureExt;
 use futures::future::join_all;
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{BoxStream, StreamExt};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug)]
-struct Configurations {
+pub(crate) struct Configurations {
     target: Arc<BuildConfiguration>,
     exec: BuildConfiguration,
     target_constraints: BTreeSet<CanonicalLabel<'static>>,
     target_platform_explicit: bool,
+    /// The CPU of the target platform, as Bazel's `$(TARGET_CPU)`.
+    target_platform_cpu: String,
 }
 
 impl Configurations {
-    async fn new(
+    pub(crate) async fn new(
         workspace: &Arc<Workspace>,
         options: &crate::BuildOptions,
     ) -> anyhow::Result<Self> {
@@ -60,6 +67,7 @@ impl Configurations {
             );
         }
         let mut target_constraints = BTreeSet::new();
+        let mut target_platform_cpu = host_platform_cpu().to_owned();
 
         if let Some(platform) = &options.platform {
             let label =
@@ -86,12 +94,14 @@ impl Configurations {
             }
             reject_explicit_attribute(rule, "parents", "platform inheritance")?;
             reject_explicit_attribute(rule, "flags", "platform flags")?;
-            target_constraints = resolve_constraint_values(
+            let constraints = resolve_constraint_values(
                 workspace,
                 crate::bazel::config::label_list(rule, "constraint_values")?,
                 || format!("target platform `{platform}`"),
             )
             .await?;
+            target_platform_cpu = platform_cpu(&repository, &constraints);
+            target_constraints = constraints.into_keys().collect();
             values.insert(
                 ConfigurationKey::Native("platforms".into()),
                 ConfigurationValue::List(vec![ConfigurationValue::Label(platform_label)]),
@@ -126,10 +136,11 @@ impl Configurations {
             exec,
             target_constraints,
             target_platform_explicit,
+            target_platform_cpu,
         })
     }
 
-    fn get(&self, kind: ConfigurationKind) -> Option<&BuildConfiguration> {
+    pub(crate) fn get(&self, kind: ConfigurationKind) -> Option<&BuildConfiguration> {
         match kind {
             ConfigurationKind::Target => Some(&self.target),
             ConfigurationKind::Exec => Some(&self.exec),
@@ -137,7 +148,30 @@ impl Configurations {
         }
     }
 
-    fn display(&self, kind: ConfigurationKind) -> &str {
+    /// The target platform, if one was given.
+    pub(crate) fn target_platform(&self) -> Option<&CanonicalLabel<'static>> {
+        match self
+            .target
+            .get(&ConfigurationKey::Native("platforms".into()))?
+        {
+            ConfigurationValue::List(platforms) => match platforms.first()? {
+                ConfigurationValue::Label(platform) => Some(platform),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The CPU of the platform that configuration `kind` builds for, as Bazel's `$(TARGET_CPU)`.
+    /// Razel runs actions on the host, so the execution platform is the host's.
+    pub(crate) fn platform_cpu(&self, kind: ConfigurationKind) -> &str {
+        match kind {
+            ConfigurationKind::Target => &self.target_platform_cpu,
+            ConfigurationKind::Exec | ConfigurationKind::Null => host_platform_cpu(),
+        }
+    }
+
+    pub(crate) fn display(&self, kind: ConfigurationKind) -> &str {
         match kind {
             ConfigurationKind::Target => self.target.checksum(),
             ConfigurationKind::Exec => self.exec.checksum(),
@@ -160,7 +194,7 @@ impl Configurations {
     }
 
     /// Matches `conditions` against configuration `kind`. The matches borrow the conditions.
-    fn match_conditions<'c>(
+    pub(crate) fn match_conditions<'c>(
         &self,
         kind: ConfigurationKind,
         conditions: &'c BTreeMap<CanonicalLabel<'_>, Condition>,
@@ -179,9 +213,45 @@ impl Configurations {
     }
 }
 
+/// Why a rule is incompatible with the target platform.
+pub(crate) struct Incompatibility<'r> {
+    /// The constraints of its `target_compatible_with`, as written.
+    pub(crate) constraints: Vec<CanonicalLabel<'r>>,
+    /// The constraint values that the target platform lacks, after following aliases.
+    pub(crate) unsatisfied: Vec<CanonicalLabel<'static>>,
+}
+
+/// The CPU of the host platform: its value for `@platforms//cpu:cpu`, as Bazel detects it.
+fn host_platform_cpu() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86" => "x86_32",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc" | "powerpc64" => "ppc",
+        architecture => architecture,
+    }
+}
+
+/// The CPU of a platform with `constraints`, mapping values to their settings: the name of its
+/// value for `@platforms//cpu:cpu`, or nothing.
+fn platform_cpu(
+    main: &crate::bazel::repo::Repository<'_>,
+    constraints: &BTreeMap<CanonicalLabel<'static>, CanonicalLabel<'static>>,
+) -> String {
+    let platforms = main
+        .resolve_repo(&crate::bazel::label::ApparentRepo::new("platforms"))
+        .unwrap_or(crate::bazel::label::CanonicalRepo::new("platforms"));
+    constraints
+        .iter()
+        .find(|(_, setting)| {
+            setting.repo == platforms && setting.package() == "cpu" && setting.name() == "cpu"
+        })
+        .map(|(value, _)| value.name().to_owned())
+        .unwrap_or_default()
+}
+
 /// The target of a select() key after following aliases: a `config_setting` or
 /// `constraint_value`. Its requirements borrow from it, so it stays loaded while they are used.
-struct Condition {
+pub(crate) struct Condition {
     target: LoadedTarget,
     /// The `values` entry for `platforms`, as the platform's canonical label.
     platform: Option<String>,
@@ -210,13 +280,13 @@ impl Condition {
 }
 
 #[derive(Debug, Clone)]
-struct ConfiguredTarget {
-    target: ExpandedTarget,
-    configuration: ConfigurationKind,
+pub(crate) struct ConfiguredTarget {
+    pub(crate) target: ExpandedTarget,
+    pub(crate) configuration: ConfigurationKind,
 }
 
 impl ConfiguredTarget {
-    fn new(loaded: LoadedTarget, requested: ConfigurationKind) -> Self {
+    pub(crate) fn new(loaded: LoadedTarget, requested: ConfigurationKind) -> Self {
         let configuration = match &loaded.target {
             Target::SourceFile(_) => ConfigurationKind::Null,
             Target::Rule(rule)
@@ -234,14 +304,21 @@ impl ConfiguredTarget {
             configuration,
         }
     }
+}
 
-    fn key(&self) -> (CanonicalLabel<'static>, ConfigurationKind) {
+impl QueryTarget for ConfiguredTarget {
+    type Key = (CanonicalLabel<'static>, ConfigurationKind);
+
+    fn key(&self) -> Self::Key {
         (self.target.label.clone(), self.configuration)
+    }
+
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.target.label, self.configuration).cmp(&(&other.target.label, other.configuration))
     }
 }
 
-type CqueryResult = Result<ConfiguredTarget, String>;
-type CqueryStream<'a> = BoxStream<'a, CqueryResult>;
+type CqueryStream<'a> = QueryResults<'a, ConfiguredTarget>;
 /// The configured targets of the universe, shared rather than copied between its readers.
 type UniverseStream<'a> = BoxStream<'a, Result<Arc<ConfiguredTarget>, String>>;
 
@@ -252,193 +329,119 @@ thread_local! {
     static ANALYZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Borrowed state for configured analysis. It holds no `let` bindings, so long-lived traversal
-/// streams can copy it without capturing binding replay buffers.
+/// Borrowed state for configured analysis. It holds no readers of shared streams, so long-lived
+/// traversal streams can copy it without holding back buffers.
 #[derive(Clone, Copy)]
-struct Analysis<'a> {
-    workspace: &'a Arc<Workspace>,
-    configurations: &'a Configurations,
-    universe: &'a [&'a str],
+pub(crate) struct Analysis<'a> {
+    pub(crate) workspace: &'a Arc<Workspace>,
+    pub(crate) configurations: &'a Configurations,
+    pub(crate) universe: &'a [&'a str],
 }
 
+/// The environment of `cquery`, whose targets are those of the universe: the configured closure
+/// of the expression's target patterns. `aquery` extends it.
+///
+/// Configured queries are evaluated in [`Order::Any`]: like Bazel's, they yield patterns in the
+/// order the universe is traversed.
 #[derive(Clone)]
-struct CqueryContext<'a> {
+pub(crate) struct ConfiguredEnvironment<'a> {
     analysis: Analysis<'a>,
-    /// The universe, traversed and analyzed once however many patterns read it. Each reader has
-    /// its own cursor; results stay buffered only until every reader has seen them.
-    universe: StreamTee<UniverseStream<'a>>,
-    /// Each binding is evaluated once and replayed to every reference. A tee buffers only
-    /// results that a lagging reference has not consumed yet.
-    variables: Vec<(&'a str, StreamTee<CqueryStream<'a>>)>,
+    /// The universe, traversed and analyzed once however many patterns read it. Each target goes
+    /// only to the readers that want it, such as the patterns that match it, so a pattern that
+    /// isn't being read, like the right operand of a union while its left one is, holds only its
+    /// own matches.
+    universe: Dispatch<'a, UniverseStream<'a>>,
+    /// The repository of each universe pattern that names an apparent one, resolved in advance
+    /// so that patterns can match targets as the universe is traversed. Each pattern reports its
+    /// error when it is read.
+    repositories: Arc<HashMap<&'a str, Result<CanonicalRepo<'static>, String>>>,
 }
 
-impl<'a> CqueryContext<'a> {
-    /// A context whose universe is not traversed until a pattern reads it. Every reader must be
-    /// created before reading starts, as a new reader starts where this context's reader is.
-    fn new(analysis: Analysis<'a>) -> Self {
+impl<'a> ConfiguredEnvironment<'a> {
+    /// An environment whose universe is not traversed until a pattern reads it. Every reader must
+    /// be created before reading starts, as a reader only gets the targets traversed after it is
+    /// created; evaluation creates them all before reading any.
+    pub(crate) async fn new(analysis: Analysis<'a>) -> Self {
+        let apparent = analysis
+            .universe
+            .iter()
+            .filter_map(|&text| {
+                match crate::bazel::label::parse_target_pattern(text, &MAIN_REPO_ROOT) {
+                    Ok(TargetPattern {
+                        repo: Repo::Apparent(apparent),
+                        ..
+                    }) => Some((text, apparent)),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut repositories = HashMap::new();
+        if !apparent.is_empty() {
+            let main = analysis
+                .workspace
+                .main_repo()
+                .await
+                .map_err(|error| error.to_string());
+            for (text, apparent) in apparent {
+                let repository = match &main {
+                    Ok(main) => main
+                        .resolve_repo(&apparent)
+                        .map(CanonicalRepo::into_owned)
+                        .ok_or_else(|| format!("Unknown apparent repository `{apparent}`")),
+                    Err(error) => Err(error.clone()),
+                };
+                repositories.insert(text, repository);
+            }
+        }
         Self {
             analysis,
-            universe: analysis
-                .walk_universe()
-                .map(|result| result.map(Arc::new))
-                .boxed()
-                .tee(),
-            variables: Vec::new(),
+            universe: Dispatch::new(
+                analysis
+                    .walk_universe()
+                    .map(|result| result.map(Arc::new))
+                    .boxed(),
+            ),
+            repositories: Arc::new(repositories),
         }
     }
 
-    fn eval(&self, expr: &'a Expr<'a>) -> CqueryStream<'a> {
-        match expr {
-            &Expr::String(pattern) => {
-                match crate::bazel::label::parse_target_pattern(pattern, &MAIN_REPO_ROOT) {
-                    Ok(pattern) => {
-                        let mut targets = self.universe.clone();
-                        let workspace = self.analysis.workspace;
-                        async_stream::stream! {
-                            let repository = match &pattern.repo {
-                                Repo::Canonical(repo) => repo.clone().into_owned(),
-                                Repo::Apparent(apparent) => {
-                                    let main = match workspace.main_repo().await {
-                                        Ok(main) => main,
-                                        Err(error) => {
-                                            yield Err(error.to_string());
-                                            return;
-                                        }
-                                    };
-                                    let Some(repo) = main.resolve_repo(apparent) else {
-                                        yield Err(format!("Unknown apparent repository `{apparent}`"));
-                                        return;
-                                    };
-                                    repo.into_owned()
-                                }
-                            };
-                            while let Some(result) = targets.next().await {
-                                match result {
-                                    Ok(target) => {
-                                        let label = &target.target.label;
-                                        let package_matches = label.package() == pattern.package
-                                            || (pattern.include_subpackages && (
-                                                pattern.package.is_empty()
-                                                || label.package().strip_prefix(pattern.package.as_ref())
-                                                    .is_some_and(|suffix| suffix.starts_with('/'))
-                                            ));
-                                        let kind_matches = match &pattern.target_kind {
-                                            TargetPatternKind::Exact(name) => label.name() == name,
-                                            TargetPatternKind::AllRules => matches!(target.target.kind, ExpandedTargetKind::Rule(_)),
-                                            TargetPatternKind::AllTargets => true,
-                                        };
-                                        if label.repo == repository && package_matches && kind_matches {
-                                            // Copy only the targets that match.
-                                            yield Ok(Arc::unwrap_or_clone(target));
-                                        }
-                                    }
-                                    Err(error) => yield Err(error),
-                                }
-                            }
-                        }
-                        .boxed()
-                    }
-                    Err(error) => stream::once(async move { Err(error.to_string()) }).boxed(),
-                }
-            }
-            Expr::Function("deps", args) => self.eval_deps(args),
-            Expr::Function("config", args) => self.eval_config(args),
-            Expr::Function(name, _) => {
-                let error = format!("Function {name} is not supported by cquery");
-                stream::once(async move { Err(error) }).boxed()
-            }
-            Expr::Let(name, value, body) => {
-                let value = self.eval(&value.inner).tee();
-                let mut nested = self.clone();
-                nested.variables.push((name, value));
-                nested.eval(&body.inner)
-            }
-            Expr::Variable(name) => {
-                match self.variables.iter().rev().find(|(bound, _)| bound == name) {
-                    Some((_, value)) => value.clone().boxed(),
-                    None => {
-                        let error = format!("Undefined variable {name}");
-                        stream::once(async move { Err(error) }).boxed()
-                    }
-                }
-            }
-            Expr::SetOp(SetOp::Union, left, right) => {
-                let left = self.eval(&left.inner);
-                let right = self.eval(&right.inner);
-                async_stream::stream! {
-                    let mut seen = HashSet::new();
-                    for mut values in [left, right] {
-                        while let Some(result) = values.next().await {
-                            match result {
-                                Ok(target) if seen.insert(target.key()) => yield Ok(target),
-                                Ok(_) => {}
-                                Err(error) => yield Err(error),
-                            }
-                        }
-                    }
-                }
-                .boxed()
-            }
-            Expr::SetOp(SetOp::Intersect, left, right) => {
-                eval_set_filter(self.eval(&left.inner), self.eval(&right.inner), true)
-            }
-            Expr::SetOp(SetOp::Difference, left, right) => {
-                eval_set_filter(self.eval(&left.inner), self.eval(&right.inner), false)
-            }
-        }
+    /// A reader of the universe's targets that `accepts` accepts, and every error.
+    fn read_universe(
+        &self,
+        accepts: impl Fn(&ConfiguredTarget) -> bool + Send + 'a,
+    ) -> CqueryStream<'a> {
+        self.universe
+            .reader(move |result| result.as_ref().map_or(true, |target| accepts(target)))
+            // Copy only the targets that the reader takes.
+            .map(|result| result.map(Arc::unwrap_or_clone))
+            .boxed()
     }
 
-    fn eval_deps(&self, args: &'a [chumsky::span::Spanned<Expr<'a>>]) -> CqueryStream<'a> {
-        if !(1..=2).contains(&args.len()) {
-            return stream::once(async { Err("deps() expects one or two arguments".to_owned()) })
-                .boxed();
-        }
-        let max_depth = match args.get(1).map(|argument| &argument.inner) {
-            None => None,
-            Some(Expr::String(depth)) => match depth.parse::<usize>() {
-                Ok(depth) => Some(depth),
-                Err(_) => {
-                    return stream::once(async {
-                        Err("deps() depth must be a non-negative integer".to_owned())
-                    })
-                    .boxed();
-                }
-            },
-            Some(_) => {
-                return stream::once(async {
-                    Err("deps() depth must be a non-negative integer".to_owned())
-                })
-                .boxed();
-            }
-        };
-        // Bazel's cquery also yields deps() breadth first. Analysis errors and cycles in the
-        // closure surface first, from the universe traversal behind the roots' patterns.
-        let analysis = self.analysis;
-        crate::query::breadth_first(
-            self.eval(&args[0].inner),
-            max_depth,
-            ConfiguredTarget::key,
-            move |target| async move { analysis.dependencies(&target).await }.boxed(),
-        )
-    }
-
-    fn eval_config(&self, args: &'a [chumsky::span::Spanned<Expr<'a>>]) -> CqueryStream<'a> {
+    fn eval_config(
+        &self,
+        scope: &Scope<'a, Self>,
+        args: &'a [chumsky::span::Spanned<Expr<'a>>],
+    ) -> CqueryStream<'a> {
         if args.len() != 2 {
-            return stream::once(async { Err("config() expects two arguments".to_owned()) })
-                .boxed();
+            return failure("config() expects two arguments");
         }
         let selector = match &args[1].inner {
             Expr::String(selector) => *selector,
-            _ => {
-                return stream::once(async {
-                    Err("config() configuration must be target, null, or a checksum".to_owned())
-                })
-                .boxed();
-            }
+            _ => return failure("config() configuration must be target, null, or a checksum"),
         };
         let configurations = self.analysis.configurations;
-        let mut values = self.eval(&args[0].inner);
-        let mut universe = self.universe.clone();
+        let mut values = scope.eval(&args[0].inner, Order::Any);
+        // While the values are read, only the targets in the configuration wait to be read.
+        let mut universe = self.read_universe(move |target| match selector {
+            "target" => target.configuration == ConfigurationKind::Target,
+            "null" => target.configuration == ConfigurationKind::Null,
+            prefix => {
+                target.configuration != ConfigurationKind::Null
+                    && configurations
+                        .display(target.configuration)
+                        .starts_with(prefix)
+            }
+        });
         async_stream::stream! {
             let mut requested = match selector {
                 "target" => Some(ConfigurationKind::Target),
@@ -455,23 +458,16 @@ impl<'a> CqueryContext<'a> {
             let mut found = false;
             while let Some(result) = universe.next().await {
                 match result {
+                    // Every target here is in a configuration that the selector matches.
                     Ok(target) => {
-                        let matches = match selector {
-                            "target" => target.configuration == ConfigurationKind::Target,
-                            "null" => target.configuration == ConfigurationKind::Null,
-                            prefix => target.configuration != ConfigurationKind::Null
-                                && configurations.display(target.configuration).starts_with(prefix),
-                        };
-                        if matches {
-                            if requested.is_some_and(|kind| kind != target.configuration) {
-                                yield Err(format!("configuration prefix `{selector}` is ambiguous"));
-                                return;
-                            }
-                            requested = Some(target.configuration);
-                            if labels.remove(&target.target.label) {
-                                found = true;
-                                yield Ok(Arc::unwrap_or_clone(target));
-                            }
+                        if requested.is_some_and(|kind| kind != target.configuration) {
+                            yield Err(format!("configuration prefix `{selector}` is ambiguous"));
+                            return;
+                        }
+                        requested = Some(target.configuration);
+                        if labels.remove(&target.target.label) {
+                            found = true;
+                            yield Ok(target);
                         }
                     }
                     Err(error) => yield Err(error),
@@ -484,6 +480,67 @@ impl<'a> CqueryContext<'a> {
             }
         }
         .boxed()
+    }
+}
+
+impl<'a> QueryEnvironment<'a> for ConfiguredEnvironment<'a> {
+    type Target = ConfiguredTarget;
+
+    fn command(&self) -> &'static str {
+        "cquery"
+    }
+
+    fn pattern(&self, text: &'a str, _order: Order) -> CqueryStream<'a> {
+        let pattern = match crate::bazel::label::parse_target_pattern(text, &MAIN_REPO_ROOT) {
+            Ok(pattern) => pattern,
+            Err(error) => return failure(error.to_string()),
+        };
+        let repository = match &pattern.repo {
+            Repo::Canonical(repo) => repo.clone().into_owned(),
+            Repo::Apparent(_) => match self.repositories.get(text) {
+                Some(Ok(repo)) => repo.clone(),
+                Some(Err(error)) => return failure(error.clone()),
+                None => return failure(format!("pattern `{text}` is not in the universe")),
+            },
+        };
+        self.read_universe(move |target| {
+            let label = &target.target.label;
+            let package_matches = label.package() == pattern.package
+                || (pattern.include_subpackages
+                    && (pattern.package.is_empty()
+                        || label
+                            .package()
+                            .strip_prefix(pattern.package.as_ref())
+                            .is_some_and(|suffix| suffix.starts_with('/'))));
+            let kind_matches = match &pattern.target_kind {
+                TargetPatternKind::Exact(name) => label.name() == name,
+                TargetPatternKind::AllRules => {
+                    matches!(target.target.kind, ExpandedTargetKind::Rule(_))
+                }
+                TargetPatternKind::AllTargets => true,
+            };
+            label.repo == repository && package_matches && kind_matches
+        })
+    }
+
+    fn dependencies(&self) -> Dependencies<'a, ConfiguredTarget> {
+        // Bazel's cquery also yields deps() breadth first. Analysis errors and cycles in the
+        // closure surface first, from the universe traversal behind the roots' patterns.
+        let analysis = self.analysis;
+        Box::new(move |target| async move { analysis.dependencies(&target).await }.boxed())
+    }
+
+    fn function(
+        &self,
+        scope: &Scope<'a, Self>,
+        name: &'a str,
+        args: &'a [chumsky::span::Spanned<Expr<'a>>],
+        _order: Order,
+    ) -> Option<CqueryStream<'a>> {
+        match name {
+            "config" => Some(self.eval_config(scope, args)),
+            _ => None,
+        }
     }
 }
 
@@ -557,7 +614,8 @@ impl<'a> Analysis<'a> {
         }.boxed()
     }
 
-    async fn dependencies(
+    /// The configured targets that `target` depends on, sorted by label.
+    pub(crate) async fn dependencies(
         &self,
         target: &ConfiguredTarget,
     ) -> anyhow::Result<Vec<ConfiguredTarget>> {
@@ -571,79 +629,41 @@ impl<'a> Analysis<'a> {
         let mut validated_rule = None;
         match &loaded.target {
             Target::Rule(rule) => {
-                let attributes = rule
-                    .rule_class()
-                    .attributes()
-                    .iter()
-                    .zip(rule.attributes.iter())
-                    .filter_map(|(schema, attribute)| Some((schema, attribute.as_ref()?)));
-                // As in Bazel, every select() key is analyzed before compatibility is known.
-                let mut condition_labels = BTreeSet::new();
-                for (schema, attribute) in attributes.clone() {
-                    for part in &attribute.value.parts {
-                        let AttributeValuePart::Selector(selector) = part else {
-                            continue;
-                        };
-                        for condition in selector.entries.keys() {
-                            condition_labels.insert(condition.as_borrowed());
-                            if schema.selector_conditions_are_dependencies {
-                                requests.push((condition.as_borrowed(), configuration));
-                            }
+                for (schema, attribute) in rule.attribute_values() {
+                    if schema.selector_conditions_are_dependencies {
+                        for selector in attribute.value.selectors() {
+                            requests.extend(
+                                selector
+                                    .entries
+                                    .keys()
+                                    .map(|condition| (condition.as_borrowed(), configuration)),
+                            );
                         }
                     }
                 }
-                let conditions = self
-                    .load_conditions(condition_labels, configuration, &BTreeSet::new())
-                    .await?;
+                let conditions = self.load_rule_conditions(rule, configuration).await?;
                 let matches = self
                     .configurations
                     .match_conditions(configuration, &conditions)?;
-
-                let mut incompatible = false;
-                if configuration == ConfigurationKind::Target
-                    && self.configurations.target_platform_explicit
-                    && let Some((schema, attribute)) = attributes
-                        .clone()
-                        .find(|(schema, _)| schema.name == "target_compatible_with")
+                if let Some(Incompatibility { constraints, .. }) = self
+                    .incompatible_constraints(rule, configuration, &matches)
+                    .await?
                 {
-                    let mut constraints = Vec::new();
-                    visit_resolved_labels(
-                        resolve_attribute(schema, &attribute.value, &matches)?,
-                        |label| constraints.push(label),
+                    // Bazel skips a directly incompatible target without resolving its other
+                    // attributes, so only its select() keys and compatibility constraints remain
+                    // dependencies. cquery reports the target instead of failing.
+                    requests.extend(
+                        constraints
+                            .into_iter()
+                            .map(|constraint| (constraint, configuration)),
                     );
-                    let resolved =
-                        join_all(constraints.iter().map(|constraint| {
-                            resolve_constraint_value(self.workspace, constraint)
-                        }))
-                        .await;
-                    for result in resolved {
-                        let (constraint, _) = result?;
-                        let requirements = ConfigurationRequirements::for_constraint(constraint);
-                        incompatible |= !self
-                            .configurations
-                            .matches(ConfigurationKind::Target, &requirements);
-                    }
-                    if incompatible {
-                        // Bazel skips a directly incompatible target without resolving its other
-                        // attributes, so only its select() keys and compatibility constraints
-                        // remain dependencies. cquery reports the target instead of failing.
-                        requests.extend(
-                            constraints
-                                .into_iter()
-                                .map(|constraint| (constraint, configuration)),
-                        );
-                    }
-                }
-
-                if !incompatible {
+                } else {
                     validated_rule = Some(rule);
-                    for (schema, attribute) in attributes {
+                    for (schema, attribute) in rule.attribute_values() {
                         let resolved = resolve_attribute(schema, &attribute.value, &matches)?;
                         if schema.dependency == AttributeDependency::Dependency {
-                            let dependency_configuration = match schema.transition {
-                                AttributeTransition::Target => configuration,
-                                AttributeTransition::Exec => ConfigurationKind::Exec,
-                            };
+                            let dependency_configuration =
+                                dependency_configuration(schema, configuration);
                             visit_resolved_labels(resolved, |label| {
                                 requests.push((label, dependency_configuration));
                             });
@@ -691,6 +711,68 @@ impl<'a> Analysis<'a> {
         Ok(dependencies)
     }
 
+    /// Loads the select() keys of `rule` for `configuration`, following aliases. As in Bazel,
+    /// every key is analyzed before the target's compatibility is known.
+    pub(crate) async fn load_rule_conditions<'r>(
+        &self,
+        rule: &'r Rule,
+        configuration: ConfigurationKind,
+    ) -> anyhow::Result<BTreeMap<CanonicalLabel<'r>, Condition>> {
+        let mut labels = BTreeSet::new();
+        for (_, attribute) in rule.attribute_values() {
+            for selector in attribute.value.selectors() {
+                labels.extend(selector.entries.keys().map(CanonicalLabel::as_borrowed));
+            }
+        }
+        self.load_conditions(labels, configuration, &BTreeSet::new())
+            .await
+    }
+
+    /// The `target_compatible_with` constraints of `rule` in `configuration`, if the target
+    /// platform lacks any of them. Like Bazel without an explicit target platform, razel only
+    /// checks compatibility with an explicit one.
+    pub(crate) async fn incompatible_constraints<'r>(
+        &self,
+        rule: &'r Rule,
+        configuration: ConfigurationKind,
+        matches: &BTreeMap<CanonicalLabel<'_>, Option<ConditionMatch<'_>>>,
+    ) -> anyhow::Result<Option<Incompatibility<'r>>> {
+        if configuration != ConfigurationKind::Target
+            || !self.configurations.target_platform_explicit
+        {
+            return Ok(None);
+        }
+        let Some((schema, attribute)) = rule.attribute_with_schema("target_compatible_with") else {
+            return Ok(None);
+        };
+        let mut constraints = Vec::new();
+        visit_resolved_labels(
+            resolve_attribute(schema, &attribute.value, matches)?,
+            |label| constraints.push(label),
+        );
+        let resolved = join_all(
+            constraints
+                .iter()
+                .map(|constraint| resolve_constraint_value(self.workspace, constraint)),
+        )
+        .await;
+        let mut unsatisfied = Vec::new();
+        for result in resolved {
+            let (constraint, _) = result?;
+            let requirements = ConfigurationRequirements::for_constraint(constraint.clone());
+            if !self
+                .configurations
+                .matches(ConfigurationKind::Target, &requirements)
+            {
+                unsatisfied.push(constraint);
+            }
+        }
+        Ok((!unsatisfied.is_empty()).then_some(Incompatibility {
+            constraints,
+            unsatisfied,
+        }))
+    }
+
     async fn validate_rule(&self, rule: &Rule, label: &CanonicalLabel<'_>) -> anyhow::Result<()> {
         match rule.rule_class().native_name() {
             Some("config_setting") => {
@@ -730,7 +812,10 @@ impl<'a> Analysis<'a> {
         Ok(())
     }
 
-    async fn required_target(&self, label: &CanonicalLabel<'_>) -> anyhow::Result<LoadedTarget> {
+    pub(crate) async fn required_target(
+        &self,
+        label: &CanonicalLabel<'_>,
+    ) -> anyhow::Result<LoadedTarget> {
         self.workspace
             .load_target(label)
             .await?
@@ -828,7 +913,9 @@ impl<'a> Analysis<'a> {
                     resolve_constraint_values(self.workspace, &requirements.constraints, || {
                         format!("config_setting `{label}`")
                     })
-                    .await?;
+                    .await?
+                    .into_keys()
+                    .collect();
                 (platform, constraints)
             }
             Some("constraint_value") => {
@@ -847,8 +934,20 @@ impl<'a> Analysis<'a> {
     }
 }
 
+/// The configuration of the dependencies that attribute `schema` of a target in `configuration`
+/// has.
+pub(crate) fn dependency_configuration(
+    schema: &AttributeSchema,
+    configuration: ConfigurationKind,
+) -> ConfigurationKind {
+    match schema.transition {
+        AttributeTransition::Target => configuration,
+        AttributeTransition::Exec => ConfigurationKind::Exec,
+    }
+}
+
 /// Resolves the select()s of `value` with the conditions in `matches`.
-fn resolve_attribute<'v>(
+pub(crate) fn resolve_attribute<'v>(
     schema: &'v AttributeSchema,
     value: &'v AttributeValue,
     matches: &BTreeMap<CanonicalLabel<'_>, Option<ConditionMatch<'_>>>,
@@ -859,7 +958,7 @@ fn resolve_attribute<'v>(
 }
 
 /// Calls `visitor` with each label of a resolved value, borrowing labels from borrowed values.
-fn visit_resolved_labels<'v>(
+pub(crate) fn visit_resolved_labels<'v>(
     value: Cow<'v, DirectAttributeValue>,
     mut visitor: impl FnMut(CanonicalLabel<'v>),
 ) {
@@ -872,39 +971,51 @@ fn visit_resolved_labels<'v>(
 }
 
 /// Resolves `constraints` concurrently through aliases, failing if two are values of the same
-/// constraint setting. `owner` describes the target that lists them, for that error.
+/// constraint setting. `owner` describes the target that lists them, for that error. Each value
+/// maps to its setting.
 async fn resolve_constraint_values<'l, 'k: 'l>(
     workspace: &Arc<Workspace>,
     constraints: impl IntoIterator<Item = &'l CanonicalLabel<'k>>,
     owner: impl FnOnce() -> String,
-) -> anyhow::Result<BTreeSet<CanonicalLabel<'static>>> {
+) -> anyhow::Result<BTreeMap<CanonicalLabel<'static>, CanonicalLabel<'static>>> {
     let resolved = join_all(
         constraints
             .into_iter()
             .map(|constraint| resolve_constraint_value(workspace, constraint)),
     )
     .await;
-    let mut values = BTreeSet::new();
+    let mut values = BTreeMap::new();
     let mut settings = BTreeSet::new();
     for result in resolved {
         let (value, setting) = result?;
-        if settings.contains(&setting) {
+        if !settings.insert(setting.clone()) {
             anyhow::bail!(
                 "{} contains multiple values for constraint setting `{setting}`",
                 owner()
             );
         }
-        settings.insert(setting);
-        values.insert(value);
+        values.insert(value, setting);
     }
     Ok(values)
 }
 
-fn collect_target_patterns<'a>(expr: &Expr<'a>, patterns: &mut Vec<&'a str>) {
+/// Collects the target patterns of `expr`, whose configured closure is the universe.
+pub(crate) fn collect_target_patterns<'a>(expr: &Expr<'a>, patterns: &mut Vec<&'a str>) {
     match expr {
         Expr::String(pattern) => patterns.push(pattern),
         Expr::Function("deps" | "config", args) => {
             if let Some(argument) = args.first() {
+                collect_target_patterns(&argument.inner, patterns);
+            }
+        }
+        Expr::Function("somepath", args) => {
+            for argument in args {
+                collect_target_patterns(&argument.inner, patterns);
+            }
+        }
+        // aquery's action filters take a regular expression, then the targets to filter.
+        Expr::Function("inputs" | "outputs" | "mnemonic", args) => {
+            if let Some(argument) = args.get(1) {
                 collect_target_patterns(&argument.inner, patterns);
             }
         }
@@ -1008,47 +1119,15 @@ async fn resolve_constraint_value(
     Ok((label, setting))
 }
 
-fn eval_set_filter<'a>(
-    mut left: CqueryStream<'a>,
-    mut right: CqueryStream<'a>,
-    include_matches: bool,
-) -> CqueryStream<'a> {
-    async_stream::stream! {
-        let mut right_keys = HashSet::new();
-        while let Some(result) = right.next().await {
-            match result {
-                Ok(target) => {
-                    right_keys.insert(target.key());
-                }
-                Err(error) => yield Err(error),
-            }
-        }
-        let mut seen = HashSet::new();
-        while let Some(result) = left.next().await {
-            match result {
-                Ok(target)
-                    if right_keys.contains(&target.key()) == include_matches
-                        && seen.insert(target.key()) =>
-                {
-                    yield Ok(target);
-                }
-                Ok(_) => {}
-                Err(error) => yield Err(error),
-            }
-        }
-    }
-    .boxed()
-}
-
 /// Streams results in evaluation order, which Bazel's cquery, having no `--order_output`, also
 /// prints: patterns in the order the universe is traversed, and `deps()` breadth first.
-pub async fn cquery<W>(
+pub(crate) async fn cquery<W>(
     out: &mut W,
     invocation_options: Arc<crate::bazel::InvocationOptions>,
     options: &crate::BuildOptions,
     output: QueryOutput,
     query: &str,
-) -> Result<(), crate::query::QueryError>
+) -> Result<(), QueryError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -1056,29 +1135,24 @@ where
     let workspace = Workspace::new(".", invocation_options)
         .await
         .map_err(crate::query::workspace_error)?;
-    let configurations = Configurations::new(&workspace, options).await?;
+    let configurations = Configurations::new(&workspace, options)
+        .await
+        .map_err(QueryError::Configuration)?;
     let mut universe = Vec::new();
     collect_target_patterns(&ast.inner, &mut universe);
-    let context = CqueryContext::new(Analysis {
-        workspace: &workspace,
-        configurations: &configurations,
-        universe: &universe,
-    });
-    let mut result = context.eval(&ast.inner);
-    // Every pattern now has its own reader of the universe. Dropping the context's reader, which
-    // never advances, lets the universe buffer release results that every pattern has read.
-    drop(context);
+    let scope = Scope::new(
+        ConfiguredEnvironment::new(Analysis {
+            workspace: &workspace,
+            configurations: &configurations,
+            universe: &universe,
+        })
+        .await,
+    );
+    let mut result = scope.eval(&ast.inner, Order::Any);
     while let Some(target) = result.next().await {
         let target = target.map_err(|error| anyhow::anyhow!("Cquery evaluation error: {error}"))?;
         if output == QueryOutput::LabelKind {
-            match &target.target.kind {
-                ExpandedTargetKind::Rule(rule_class) => {
-                    out.write_all(rule_class.as_bytes()).await?;
-                    out.write_all(b" rule ").await?;
-                }
-                ExpandedTargetKind::SourceFile => out.write_all(b"source file ").await?,
-                ExpandedTargetKind::GeneratedFile => out.write_all(b"generated file ").await?,
-            }
+            crate::query::write_kind(out, &target.target.kind).await?;
         }
         crate::query::write_label(out, &target.target.label).await?;
         out.write_all(b" (").await?;
@@ -1122,6 +1196,7 @@ mod tests {
             target,
             target_constraints: BTreeSet::new(),
             target_platform_explicit: false,
+            target_platform_cpu: host_platform_cpu().to_owned(),
         };
         (root, workspace, configurations)
     }
@@ -1135,13 +1210,15 @@ mod tests {
         let expression = crate::query_syntax::parse(source).unwrap();
         let mut universe = Vec::new();
         collect_target_patterns(&expression.inner, &mut universe);
-        let context = CqueryContext::new(Analysis {
-            workspace,
-            configurations,
-            universe: &universe,
-        });
-        let mut results = context.eval(&expression.inner);
-        drop(context);
+        let scope = Scope::new(
+            ConfiguredEnvironment::new(Analysis {
+                workspace,
+                configurations,
+                universe: &universe,
+            })
+            .await,
+        );
+        let mut results = scope.eval(&expression.inner, Order::Any);
         let mut labels = Vec::new();
         while let Some(result) = results.next().await {
             let failed = result.is_err();
@@ -1151,6 +1228,24 @@ mod tests {
             }
         }
         labels
+    }
+
+    #[test]
+    fn the_universe_holds_the_patterns_of_every_target_expression() {
+        let patterns = |source| {
+            let expression = crate::query_syntax::parse(source).unwrap();
+            let mut patterns = Vec::new();
+            collect_target_patterns(&expression.inner, &mut patterns);
+            patterns.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        // Neither a depth, a configuration nor a filter's pattern is a target pattern.
+        assert_eq!(
+            patterns(
+                "somepath(//:a, deps(//:b, 2)) + config(//:c, target) \
+                 + inputs('//:x', somepath(//:d + //:e, let v = //:f in $v))"
+            ),
+            ["//:a", "//:b", "//:c", "//:d", "//:e", "//:f"]
+        );
     }
 
     #[tokio::test]
@@ -1207,6 +1302,82 @@ mod tests {
         // The 32 roots and their shared dependency, each analyzed once rather than once per
         // pattern.
         assert_eq!(ANALYZED.get(), 33);
+    }
+
+    #[tokio::test]
+    async fn patterns_that_are_not_being_read_hold_only_their_own_matches() {
+        let targets = (0..32)
+            .map(|index| format!("filegroup(name = 't{index}')\n"))
+            .collect::<String>();
+        let (_root, workspace, configurations) =
+            test_workspace(&[("", &targets), ("sub", "filegroup(name = 'other')")]).await;
+        for (source, held, count) in [
+            // While the left operand reads the whole universe, the right one holds one target.
+            ("//... + //:t0", 1, 33),
+            // config() reads its argument first, whose pattern holds its one match, and holds
+            // none of the universe's targets, as none is in the null configuration.
+            ("//... + config(//sub:other, null)", 1, 33),
+        ] {
+            let expression = crate::query_syntax::parse(source).unwrap();
+            let mut universe = Vec::new();
+            collect_target_patterns(&expression.inner, &mut universe);
+            let scope = Scope::new(
+                ConfiguredEnvironment::new(Analysis {
+                    workspace: &workspace,
+                    configurations: &configurations,
+                    universe: &universe,
+                })
+                .await,
+            );
+            let mut results = scope.eval(&expression.inner, Order::Any);
+            let mut most_held = 0;
+            let mut read = 0;
+            while let Some(result) = results.next().await {
+                if source.contains("config") && read == 33 {
+                    // `//sub:other` is never in the null configuration.
+                    assert!(result.is_err(), "{source}");
+                    break;
+                }
+                result.unwrap();
+                read += 1;
+                most_held = most_held.max(scope.env.universe.queued());
+            }
+            assert_eq!(read, count, "{source}");
+            assert_eq!(most_held, held, "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn apparent_repository_patterns_match_their_resolved_repository() {
+        let (_root, workspace, configurations) =
+            test_workspace(&[("", "filegroup(name = 'a')\nfilegroup(name = 'b')")]).await;
+        let expression = crate::query_syntax::parse("@alias//:a + @missing//:b").unwrap();
+        let mut environment = ConfiguredEnvironment::new(Analysis {
+            workspace: &workspace,
+            configurations: &configurations,
+            universe: &["//:a", "//:b"],
+        })
+        .await;
+        // As though the main repository mapped `@alias` to itself.
+        environment.repositories = Arc::new(HashMap::from([
+            ("@alias//:a", Ok(crate::bazel::label::MAIN_REPO)),
+            (
+                "@missing//:b",
+                Err("Unknown apparent repository `@missing`".to_owned()),
+            ),
+        ]));
+        let results = Scope::new(environment)
+            .eval(&expression.inner, Order::Any)
+            .map(|result| result.map(|target| target.target.label.to_string()))
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            results,
+            [
+                Ok("@@//:a".to_owned()),
+                Err("Unknown apparent repository `@missing`".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

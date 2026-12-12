@@ -1,0 +1,34 @@
+# Filegroups and aliases that depend on each other, and genrules that consume them.
+filegroup(
+    name = "group_a",
+    srcs = [":group_b"],
+)
+
+filegroup(
+    name = "group_b",
+    srcs = [":group_a"],
+)
+
+genrule(
+    name = "uses_groups",
+    srcs = [":group_a"],
+    outs = ["uses_groups.txt"],
+    cmd = "touch $@",
+)
+
+alias(
+    name = "alias_a",
+    actual = ":alias_b",
+)
+
+alias(
+    name = "alias_b",
+    actual = ":alias_a",
+)
+
+genrule(
+    name = "uses_aliases",
+    outs = ["uses_aliases.txt"],
+    cmd = "touch $@",
+    tools = [":alias_a"],
+)

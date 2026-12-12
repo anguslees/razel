@@ -73,6 +73,39 @@ impl<'a> CanonicalRepo<'a> {
     pub fn into_name(self) -> Cow<'a, str> {
         self.0
     }
+
+    pub fn is_main(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The path of this repository's files from the execution root, as Bazel's
+    /// `RepositoryName.getExecPath()`: empty for the main repository and `external/<name>` for
+    /// others. Bazel's `--experimental_sibling_repository_layout` would make it `../<name>`.
+    pub fn exec_path(&self) -> Cow<'_, str> {
+        if self.is_main() {
+            Cow::Borrowed("")
+        } else {
+            Cow::Owned(format!("external/{}", self.0))
+        }
+    }
+
+    /// The path of this repository's files in a runfiles tree, relative to the main
+    /// repository's runfiles, as Bazel's `RepositoryName.getRunfilesPath()`: empty for the main
+    /// repository and `../<name>` for others. Unlike exec paths, no Bazel flag changes it.
+    pub fn runfiles_path(&self) -> Cow<'_, str> {
+        if self.is_main() {
+            Cow::Borrowed("")
+        } else {
+            Cow::Owned(format!("../{}", self.0))
+        }
+    }
+
+    /// The name of this repository's directory in a runfiles tree, which runfiles libraries'
+    /// `Rlocation` paths start with. Bzlmod names the main repository's `_main`, and others
+    /// after their canonical names.
+    pub fn runfiles_directory(&self) -> &str {
+        if self.is_main() { "_main" } else { &self.0 }
+    }
 }
 
 impl<'a> AsRef<str> for CanonicalRepo<'a> {
@@ -432,11 +465,9 @@ impl<'a, R> Label<'a, R> {
     where
         R: AsRef<str>,
     {
-        if self.repo.as_ref().is_empty() {
-            "".to_string()
-        } else {
-            format!("external/{}", self.repo_name())
-        }
+        CanonicalRepo::new(self.repo_name())
+            .exec_path()
+            .into_owned()
     }
 }
 
@@ -1126,6 +1157,20 @@ mod tests {
 
         let label_repo = Label::new(CanonicalRepo::new("my_repo"), "pkg", "tgt");
         assert_eq!(label_repo.workspace_root(), "external/my_repo");
+    }
+
+    #[test]
+    fn test_repository_paths() {
+        assert!(MAIN_REPO.is_main());
+        assert_eq!(MAIN_REPO.exec_path(), "");
+        assert_eq!(MAIN_REPO.runfiles_path(), "");
+        assert_eq!(MAIN_REPO.runfiles_directory(), "_main");
+
+        let repo = CanonicalRepo::new("rules+");
+        assert!(!repo.is_main());
+        assert_eq!(repo.exec_path(), "external/rules+");
+        assert_eq!(repo.runfiles_path(), "../rules+");
+        assert_eq!(repo.runfiles_directory(), "rules+");
     }
 
     #[test]

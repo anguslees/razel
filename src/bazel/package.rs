@@ -88,6 +88,22 @@ impl<'a> PackageId<'a> {
     pub fn label<'b>(&'b self, name: &'b str) -> CanonicalLabel<'b> {
         CanonicalLabel::new(self.repository.as_borrowed(), self.package.as_ref(), name)
     }
+
+    /// The package of `label`, borrowing from it.
+    pub fn of_label<'l>(label: &'l CanonicalLabel<'_>) -> PackageId<'l> {
+        PackageId::new(label.repo.as_borrowed(), label.package())
+    }
+
+    /// The path of this package's files from the execution root, or from the root of an output
+    /// directory, as Bazel's `PackageIdentifier.getExecPath()`.
+    pub fn exec_path(&self) -> String {
+        let repository = self.repository.exec_path();
+        match (repository.as_ref(), self.package.as_ref()) {
+            ("", package) => package.to_owned(),
+            (repository, "") => repository.to_owned(),
+            (repository, package) => format!("{repository}/{package}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -631,6 +647,22 @@ mod tests {
 
     fn label(name: &str) -> CanonicalLabel<'static> {
         CanonicalLabel::new(MAIN_REPO, "", name.to_owned())
+    }
+
+    #[test]
+    fn package_exec_paths_start_with_their_repository() {
+        assert_eq!(PackageId::new(MAIN_REPO, "").exec_path(), "");
+        assert_eq!(PackageId::new(MAIN_REPO, "a/b").exec_path(), "a/b");
+        let external = CanonicalRepo::new("rules+");
+        assert_eq!(
+            PackageId::new(external.clone(), "").exec_path(),
+            "external/rules+"
+        );
+        let label = CanonicalLabel::new(external, "a/b", "c");
+        assert_eq!(
+            PackageId::of_label(&label).exec_path(),
+            "external/rules+/a/b"
+        );
     }
 
     fn explicit(

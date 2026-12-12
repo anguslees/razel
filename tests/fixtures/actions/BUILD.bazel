@@ -1,0 +1,126 @@
+package(default_visibility = ["//visibility:public"])
+
+config_setting(
+    name = "fancy",
+    define_values = {"style": "fancy"},
+)
+
+constraint_setting(name = "color")
+
+constraint_value(
+    name = "red",
+    constraint_setting = ":color",
+)
+
+constraint_value(
+    name = "blue",
+    constraint_setting = ":color",
+)
+
+platform(
+    name = "red_platform",
+    constraint_values = [":red"],
+)
+
+filegroup(
+    name = "inner",
+    srcs = [
+        "b.txt",
+        "a.txt",
+    ],
+)
+
+# Files keep their first position, so `a.txt` follows `b.txt`.
+filegroup(
+    name = "sources",
+    srcs = [
+        "c.txt",
+        ":inner",
+        "a.txt",
+    ],
+)
+
+alias(
+    name = "tool_alias",
+    actual = ":tool",
+)
+
+genrule(
+    name = "tool",
+    outs = ["tool.sh"],
+    cmd = "echo 'echo tool' > $@",
+    executable = True,
+)
+
+genrule(
+    name = "generate",
+    srcs = [
+        ":sources",
+        "sub/d.txt",
+    ],
+    outs = ["sub/generated.txt"],
+    cmd = "$(location :tool_alias) $(SRCS) > $@; echo $(@D) $(RULEDIR) $(locations :sources) " +
+          "$(execpath sub/d.txt) $(rootpath sub/d.txt) $(rootpath :tool) " +
+          "$(rlocationpaths :sources) $(BINDIR) $(GENDIR) $(COMPILATION_MODE) $$HOME \"it's\"",
+    local = True,
+    message = "Generating",
+    tags = [
+        "cpu:2",
+        "manual",
+        "no-remote",
+        "requires-network",
+    ],
+    tools = [":tool_alias"],
+)
+
+genrule(
+    name = "multiple",
+    srcs = [
+        "sub/generated.txt",
+        ":tool",
+    ],
+    outs = [
+        "one.txt",
+        "sub/two.txt",
+    ],
+    # `cmd_bash` takes precedence.
+    cmd = "echo $(OUTS)",
+    cmd_bash = select({
+        ":fancy": "echo fancy $(STYLE) > $(location one.txt); touch $(location sub/two.txt)",
+        "//conditions:default": "touch $(OUTS) # $(@D) $(SRCS)",
+    }),
+)
+
+genrule(
+    name = "long",
+    outs = ["long.txt"],
+    cmd = "echo " + "x" * 64000 + " > $@",
+)
+
+genrule(
+    name = "stamped",
+    outs = ["stamped.txt"],
+    cmd = "touch $@",
+    stamp = True,
+)
+
+genrule(
+    name = "red_only",
+    outs = ["red.txt"],
+    cmd = "touch $@",
+    target_compatible_with = [":red"],
+)
+
+genrule(
+    name = "blue_only",
+    outs = ["blue.txt"],
+    cmd = "touch $@",
+    target_compatible_with = [":blue"],
+)
+
+genrule(
+    name = "uses_blue",
+    srcs = [":blue_only"],
+    outs = ["uses_blue.txt"],
+    cmd = "cp $< $@",
+)

@@ -1,0 +1,6 @@
+genrule(
+    name = "pkg",
+    srcs = ["//:generate"],
+    outs = ["pkg.txt"],
+    cmd = "cp $< $@ # $(@D) $(RULEDIR) $(location //:generate)",
+)
