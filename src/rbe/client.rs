@@ -19,6 +19,7 @@ use reapi::content_addressable_storage_client::ContentAddressableStorageClient;
 use reapi::execution_client::ExecutionClient;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::OnceCell;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
@@ -33,11 +34,61 @@ const DEFAULT_MAX_BATCH_TOTAL_SIZE: usize = 4 * 1024 * 1024;
 /// its status, and their framing. This overestimates, to keep batches within the limit.
 const BATCH_OVERHEAD_PER_BLOB: usize = 256;
 
-/// How many bytes of a blob each ByteStream write request carries.
-const WRITE_CHUNK_SIZE: usize = 64 * 1024;
+// Throughput to a distant service is at most the data in flight (sent, but not yet acknowledged)
+// per round trip, so reaching 10 Gbit/s over a 200 ms round trip takes 250 MB in flight. These
+// limit what razel can have in flight:
+//
+// * HTTP/2 flow control. A receiver advertises how much it will buffer, per connection and per
+//   stream (request), and the sender waits for it to read data before sending more. For downloads,
+//   razel advertises CONNECTION_WINDOW and STREAM_WINDOW. For uploads, the service advertises its
+//   own: grpc-go's servers start at 64 KiB and grow theirs to 16 MiB as they measure the connection,
+//   and hyper's servers, such as NativeLink by default, advertise 1 MiB.
+// * TCP. The kernel's socket buffers limit each connection: by default, to 4 MiB each way on macOS,
+//   and on Linux to 4 MiB for sending and 6 MiB or more for receiving.
+// * gRPC. One request is one HTTP/2 stream, which has only its stream window in flight, and the
+//   requests on one connection share its window. Messages are sent one after another without
+//   waiting for replies, so their size doesn't limit what is in flight.
+//
+// So the client spreads requests over CONNECTIONS connections, makes many requests at once, and
+// reads each large blob in parts, at once.
+
+/// How many connections a client makes to its service, each when it first needs it. Requests take
+/// turns between them.
+const CONNECTIONS: usize = 16;
+
+/// How much the service may send on one connection before razel reads it. This also limits the
+/// memory that data razel hasn't read yet can take, to this much per connection. Over all the
+/// connections, it's enough for 10 Gbit/s over 200 ms.
+const CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
+
+/// How much the service may send in one response before razel reads it. This is less than the
+/// connection's window, so that a response that razel reads slowly doesn't stall the others on its
+/// connection.
+const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+
+/// Blobs larger than this are read in parts of this size, several at once, since one response can
+/// only have [`STREAM_WINDOW`] in flight. The service can send a part this size without waiting for
+/// razel to read it.
+const READ_PART_SIZE: u64 = STREAM_WINDOW as u64;
+
+/// How many parts of one blob razel reads at once: enough to fill the windows of all the
+/// connections. This also limits how far a stream of a blob reads ahead of its reader, to this many
+/// parts (256 MiB).
+const MAX_CONCURRENT_READ_PARTS: usize = CONNECTIONS * (CONNECTION_WINDOW / STREAM_WINDOW) as usize;
+
+/// How many bytes of a blob each ByteStream write request carries. Larger messages take less work
+/// per byte to send. This is well within the 4 MiB that gRPC servers accept by default.
+const WRITE_CHUNK_SIZE: usize = 1024 * 1024;
 
 /// How many batch or ByteStream uploads [`RemoteClient::upload_blobs`] makes at once.
-const MAX_CONCURRENT_UPLOADS: usize = 16;
+///
+/// Each takes at least a round trip, so this limits uploads of many blobs to this many per round
+/// trip. Servers may also limit the batches they accept to as little as 64 KiB (NativeLink does),
+/// leaving ByteStream writes, one per blob, for anything larger. So this is high, as Bazel's
+/// defaults are (100 requests on each of up to 100 connections), though within the 100 or more
+/// requests that servers usually allow at once on each connection. The blobs are in memory
+/// already, so this takes no more memory.
+const MAX_CONCURRENT_UPLOADS: usize = 64 * CONNECTIONS;
 
 /// The gRPC metadata key under which REAPI clients describe themselves and their requests.
 const REQUEST_METADATA_KEY: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
@@ -51,11 +102,13 @@ const EXECUTE_RESPONSE_TYPE_URL: &str =
 /// The client uses one digest function for all its digests, which it chooses from those the
 /// server supports when it first needs one: see [`RemoteClient::digest_function`].
 ///
-/// Cloning a client is cheap: clones share their connection, and what they learn of the server's
+/// Cloning a client is cheap: clones share their connections, and what they learn of the server's
 /// capabilities.
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteClient {
-    channel: Channel,
+    /// Connections to the service, which requests take turns between.
+    channels: Arc<[Channel]>,
+    next_channel: Arc<AtomicUsize>,
     instance_name: Arc<str>,
     /// The digest function to use, as `--digest_function` gives, or `None` for the client to
     /// choose one.
@@ -66,8 +119,13 @@ pub(crate) struct RemoteClient {
 }
 
 impl RemoteClient {
-    /// A client of `instance_name` at `channel`.
-    pub(crate) fn new(channel: Channel, instance_name: impl Into<Arc<str>>) -> Self {
+    /// A client of `instance_name` over `channels`, which are connections to the same service.
+    pub(crate) fn new(
+        channels: impl IntoIterator<Item = Channel>,
+        instance_name: impl Into<Arc<str>>,
+    ) -> Self {
+        let channels: Arc<[Channel]> = channels.into_iter().collect();
+        assert!(!channels.is_empty(), "a client needs a connection");
         let request_metadata = reapi::RequestMetadata {
             tool_details: Some(reapi::ToolDetails {
                 tool_name: "razel".to_owned(),
@@ -76,7 +134,8 @@ impl RemoteClient {
             ..Default::default()
         };
         Self {
-            channel,
+            channels,
+            next_channel: Arc::default(),
             instance_name: instance_name.into(),
             requested_digest_function: None,
             capabilities: Arc::default(),
@@ -100,14 +159,16 @@ impl RemoteClient {
     /// and `--remote_cache` take: `grpc://host:port` for plaintext, or `grpcs://host:port` or just
     /// `host:port` for TLS.
     ///
-    /// This doesn't connect yet: the client connects when it first makes a request, so commands
-    /// that don't use the service don't wait for it. It must be called in a Tokio runtime, and the
-    /// client only works while that runtime runs.
+    /// This doesn't connect yet: the client makes each of its [`CONNECTIONS`] connections when it
+    /// first uses it, so commands that don't use the service don't wait for it. It must be called
+    /// in a Tokio runtime, and the client only works while that runtime runs.
     pub(crate) fn connect_lazy(
         target: &str,
         instance_name: impl Into<Arc<str>>,
     ) -> anyhow::Result<Self> {
-        Ok(Self::new(endpoint(target)?.connect_lazy(), instance_name))
+        let endpoint = endpoint(target)?;
+        let channels = (0..CONNECTIONS).map(|_| endpoint.connect_lazy());
+        Ok(Self::new(channels, instance_name))
     }
 
     pub(crate) fn instance_name(&self) -> &str {
@@ -144,7 +205,7 @@ impl RemoteClient {
                 let request = reapi::GetCapabilitiesRequest {
                     instance_name: self.instance_name.to_string(),
                 };
-                let response = CapabilitiesClient::new(self.channel.clone())
+                let response = CapabilitiesClient::new(self.channel())
                     .get_capabilities(self.request(request))
                     .await?;
                 Ok(response.into_inner())
@@ -191,7 +252,12 @@ impl RemoteClient {
         Ok(contents.freeze())
     }
 
-    /// Streams a blob from the CAS with ByteStream, as the server sends it.
+    /// Streams a blob from the CAS with ByteStream.
+    ///
+    /// A blob of up to [`READ_PART_SIZE`] is streamed as the server sends it. A larger blob is read
+    /// in parts of that size, up to [`MAX_CONCURRENT_READ_PARTS`] at once, and streamed a part at a
+    /// time, in order. Reading stops when the stream isn't read, after the service has sent what
+    /// its windows allow.
     ///
     /// This returns once the first of the contents arrive, so an error such as the blob being
     /// missing is returned here, rather than from the stream. The stream checks that the contents
@@ -202,33 +268,93 @@ impl RemoteClient {
     ) -> Result<BoxStream<'static, Result<Bytes, Status>>, Status> {
         let function = self.digest_function().await?;
         let mut verifier = Verifier::new(function, digest)?;
-        if digest.size_bytes == 0 {
+        let size = verifier.expected_size;
+        if size == 0 {
             // Servers needn't store the empty blob, so don't ask for it.
             verifier.finish()?;
             return Ok(stream::empty().boxed());
         }
-        let request = bytestream::ReadRequest {
-            resource_name: self.blob_resource_name(function, digest),
-            read_offset: 0,
-            read_limit: 0,
-        };
-        let mut responses = self
-            .byte_stream()
-            .read(self.request(request))
-            .await?
-            .into_inner();
-        // Servers may only report errors after their response starts.
-        let first = responses.message().await?;
+        let resource_name = self.blob_resource_name(function, digest);
+        if size <= READ_PART_SIZE {
+            let mut responses = self.read_responses(resource_name, 0, 0).await?;
+            // Servers may only report errors after their response starts.
+            let first = responses.message().await?;
+            return Ok(async_stream::try_stream! {
+                let mut next = first;
+                while let Some(response) = next {
+                    verifier.update(&response.data)?;
+                    yield Bytes::from(response.data);
+                    next = responses.message().await?;
+                }
+                verifier.finish()?;
+            }
+            .boxed());
+        }
+
+        let client = self.clone();
+        let parts = (0..size)
+            .step_by(READ_PART_SIZE as usize)
+            .map(move |offset| {
+                let limit = READ_PART_SIZE.min(size - offset);
+                client
+                    .clone()
+                    .read_part(resource_name.clone(), offset, limit)
+            });
+        let mut parts = stream::iter(parts).buffered(MAX_CONCURRENT_READ_PARTS);
+        let first = parts.try_next().await?;
         Ok(async_stream::try_stream! {
             let mut next = first;
-            while let Some(response) = next {
-                verifier.update(&response.data)?;
-                yield Bytes::from(response.data);
-                next = responses.message().await?;
+            while let Some(part) = next {
+                verifier.update(&part)?;
+                yield part;
+                next = parts.try_next().await?;
             }
             verifier.finish()?;
         }
         .boxed())
+    }
+
+    /// The responses to a ByteStream read of `limit` bytes of a blob from `offset`, or of the rest
+    /// of it if `limit` is 0.
+    async fn read_responses(
+        &self,
+        resource_name: String,
+        offset: u64,
+        limit: u64,
+    ) -> Result<tonic::Streaming<bytestream::ReadResponse>, Status> {
+        let request = bytestream::ReadRequest {
+            resource_name,
+            read_offset: offset as i64,
+            read_limit: limit as i64,
+        };
+        Ok(self
+            .byte_stream()
+            .read(self.request(request))
+            .await?
+            .into_inner())
+    }
+
+    /// Reads `limit` bytes of a blob from `offset`, which the blob must have.
+    async fn read_part(
+        self,
+        resource_name: String,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Bytes, Status> {
+        let mut responses = self.read_responses(resource_name, offset, limit).await?;
+        let mut part = BytesMut::with_capacity(limit as usize);
+        while let Some(response) = responses.message().await? {
+            if (part.len() + response.data.len()) as u64 > limit {
+                break;
+            }
+            part.extend_from_slice(&response.data);
+        }
+        if part.len() as u64 != limit {
+            return Err(Status::data_loss(format!(
+                "server sent the wrong amount of the {limit} bytes from offset {offset} of a blob"
+            )));
+        }
+        Ok(part.freeze())
     }
 
     /// Reads blobs from the CAS in one request, which must fit in a batch. Unlike the other reads,
@@ -405,7 +531,7 @@ impl RemoteClient {
             digest_function: self.digest_function().await?.into(),
             ..Default::default()
         };
-        match ActionCacheClient::new(self.channel.clone())
+        match ActionCacheClient::new(self.channel())
             .get_action_result(self.request(request))
             .await
         {
@@ -428,7 +554,7 @@ impl RemoteClient {
             digest_function: self.digest_function().await?.into(),
             ..Default::default()
         };
-        let response = ActionCacheClient::new(self.channel.clone())
+        let response = ActionCacheClient::new(self.channel())
             .update_action_result(self.request(request))
             .await?;
         Ok(response.into_inner())
@@ -444,7 +570,9 @@ impl RemoteClient {
         action_digest: &Digest,
         skip_cache_lookup: bool,
     ) -> Result<reapi::ExecuteResponse, Status> {
-        let mut client = ExecutionClient::new(self.channel.clone());
+        // Waiting for the operation uses the same connection, as a load balancer may route
+        // connections to different servers.
+        let mut client = ExecutionClient::new(self.channel());
         let request = reapi::ExecuteRequest {
             instance_name: self.instance_name.to_string(),
             skip_cache_lookup,
@@ -480,12 +608,18 @@ impl RemoteClient {
         }
     }
 
+    /// The connection for the next request.
+    fn channel(&self) -> Channel {
+        let next = self.next_channel.fetch_add(1, Ordering::Relaxed);
+        self.channels[next % self.channels.len()].clone()
+    }
+
     fn cas(&self) -> ContentAddressableStorageClient<Channel> {
-        ContentAddressableStorageClient::new(self.channel.clone())
+        ContentAddressableStorageClient::new(self.channel())
     }
 
     fn byte_stream(&self) -> ByteStreamClient<Channel> {
-        ByteStreamClient::new(self.channel.clone())
+        ByteStreamClient::new(self.channel())
     }
 
     /// A request carrying `message`, and metadata that describes razel to the server.
@@ -628,7 +762,9 @@ fn endpoint(target: &str) -> anyhow::Result<Endpoint> {
     };
     let uri = format!("{}://{authority}", if tls { "https" } else { "http" });
     let endpoint = Endpoint::from_shared(uri)
-        .with_context(|| format!("invalid remote endpoint `{target}`"))?;
+        .with_context(|| format!("invalid remote endpoint `{target}`"))?
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW);
     if tls {
         install_tls_cryptography()?;
         return endpoint
@@ -1068,6 +1204,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_blobs_are_read_in_parts() {
+        let client = testing::client();
+        let part = READ_PART_SIZE as usize;
+        for size in [part - 1, part, part + 1, 3 * part, 3 * part + 7] {
+            let mut data = b"large_blobs_are_read_in_parts".to_vec();
+            data.extend((data.len()..size).map(|index| (index % 253) as u8));
+            let data = Bytes::from(data);
+            let digest = client.digest_of(&data).await.unwrap();
+            client
+                .upload_blobs([(digest.clone(), data.clone())])
+                .await
+                .unwrap();
+            let chunks = client
+                .read_blob_stream(&digest)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            if size > part {
+                // Each part arrives whole, in order.
+                assert_eq!(chunks.len(), size.div_ceil(part), "{size}");
+                assert!(
+                    chunks[..chunks.len() - 1]
+                        .iter()
+                        .all(|chunk| chunk.len() == part)
+                );
+            }
+            assert_eq!(chunks.concat(), data, "{size}");
+        }
+    }
+
+    #[tokio::test]
     async fn upload_blobs_batches_many_small_blobs() {
         for (client, function) in testing::clients() {
             let blobs = (0..100)
@@ -1127,6 +1296,15 @@ mod tests {
                 client.read_blob(&missing).await.unwrap_err().code(),
                 Code::NotFound
             );
+            // A missing blob that would be read in parts fails the same way.
+            let missing_large = Digest {
+                size_bytes: 3 * READ_PART_SIZE as i64,
+                ..missing.clone()
+            };
+            let Err(error) = client.read_blob_stream(&missing_large).await else {
+                panic!("streamed a large blob missing from the CAS");
+            };
+            assert_eq!(error.code(), Code::NotFound);
 
             let wrong_empty = Digest {
                 hash: digest.hash.clone(),
@@ -1377,5 +1555,124 @@ mod tests {
             matches!(error.code(), Code::FailedPrecondition | Code::NotFound),
             "{error}"
         );
+    }
+}
+
+/// Benchmarks of throughput to a distant service: the test service, behind a proxy that delays
+/// traffic by `RAZEL_BENCH_RTT_MS` (200 ms by default). Run them with
+/// `cargo test --release --bin razel throughput -- --ignored --nocapture --test-threads=1`.
+///
+/// The proxy doesn't model TCP's limits on what is in flight, which razel's connections would also
+/// meet over a real network, nor bandwidth: everything runs on one machine.
+#[cfg(test)]
+mod throughput {
+    use super::*;
+    use crate::rbe::testenv;
+    use std::time::{Duration, Instant};
+
+    const MIB: f64 = 1024.0 * 1024.0;
+
+    /// The round trip to the service: `RAZEL_BENCH_RTT_MS`, or 200 ms.
+    fn round_trip() -> Duration {
+        Duration::from_millis(env_or("RAZEL_BENCH_RTT_MS", 200))
+    }
+
+    /// How many bytes each benchmark moves: `RAZEL_BENCH_MIB` MiB, or 256 MiB.
+    fn total_size() -> usize {
+        env_or("RAZEL_BENCH_MIB", 256) as usize * 1024 * 1024
+    }
+
+    fn env_or(name: &str, default: u64) -> u64 {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    }
+
+    /// Contents of `size` bytes that no other run of the test has used.
+    fn unique_contents(size: usize) -> Bytes {
+        let seed = uuid::Uuid::new_v4();
+        let mut data = Vec::with_capacity(size);
+        let mut counter = 0u64;
+        while data.len() < size {
+            data.extend_from_slice(&blake3::hash(&[seed.as_bytes(), &counter.to_le_bytes()[..]].concat()).as_bytes()[..]);
+            counter += 1;
+        }
+        data.truncate(size);
+        Bytes::from(data)
+    }
+
+    fn report(what: &str, bytes: usize, elapsed: Duration) {
+        eprintln!(
+            "THROUGHPUT {what}: {:.0} MiB in {:.2}s = {:.1} MiB/s",
+            bytes as f64 / MIB,
+            elapsed.as_secs_f64(),
+            bytes as f64 / MIB / elapsed.as_secs_f64()
+        );
+    }
+
+    async fn client() -> RemoteClient {
+        let nativelink = testenv::nativelink();
+        let endpoint = testenv::with_latency(nativelink.endpoint(), round_trip()).await;
+        let client = RemoteClient::connect_lazy(&endpoint, nativelink.instance_name()).unwrap();
+        // Make every connection, and learn the capabilities, before timing anything, as a build
+        // would have by the time it moves much data.
+        client.digest_function().await.unwrap();
+        futures::future::try_join_all((0..CONNECTIONS).map(|_| client.find_missing_blobs([])))
+            .await
+            .unwrap();
+        client
+    }
+
+    #[ignore = "a benchmark"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn throughput_of_one_large_blob() {
+        let client = client().await;
+        let data = unique_contents(total_size());
+        let digest = client.digest_of(&data).await.unwrap();
+
+        let start = Instant::now();
+        client
+            .upload_blobs([(digest.clone(), data.clone())])
+            .await
+            .unwrap();
+        report("upload 1 blob", data.len(), start.elapsed());
+
+        let start = Instant::now();
+        let read = client.read_blob(&digest).await.unwrap();
+        report("download 1 blob", data.len(), start.elapsed());
+        assert_eq!(read, data);
+    }
+
+    #[ignore = "a benchmark"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn throughput_of_many_blobs() {
+        let client = client().await;
+        let blobs = (0..total_size() / (128 << 10))
+            .map(|_| unique_contents(128 << 10))
+            .collect::<Vec<_>>();
+        let total = blobs.iter().map(Bytes::len).sum();
+        let mut digests = Vec::new();
+        for data in &blobs {
+            digests.push(client.digest_of(data).await.unwrap());
+        }
+
+        let start = Instant::now();
+        client
+            .upload_blobs(digests.iter().cloned().zip(blobs.iter().cloned()))
+            .await
+            .unwrap();
+        report("upload 128 KiB blobs", total, start.elapsed());
+
+        let start = Instant::now();
+        let read = stream::iter(&digests)
+            .map(|digest| client.read_blob(digest))
+            .buffered(MAX_CONCURRENT_UPLOADS)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        report(
+            "download 128 KiB blobs, 1024 at a time",
+            total,
+            start.elapsed(),
+        );
+        assert_eq!(read, blobs);
     }
 }

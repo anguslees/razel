@@ -179,7 +179,15 @@ fn config(scratch: &Path, port: u16) -> String {
             servers: [
                 {{
                     name: "rbe",
-                    listener: {{ http: {{ socket_address: "127.0.0.1:{port}" }} }},
+                    listener: {{
+                        http: {{
+                            socket_address: "127.0.0.1:{port}",
+                            // Grow HTTP/2 windows as the connection allows, as grpc-go's servers,
+                            // which serve most REAPI services, do. Otherwise, NativeLink allows
+                            // only 1 MiB of each upload in flight.
+                            advanced_http: {{ experimental_http2_adaptive_window: true }},
+                        }},
+                    }},
                     services: {{
                         cas: [{{ instance_name: "{INSTANCE_NAME}", cas_store: "CAS" }}],
                         bytestream: [{{ instance_name: "{INSTANCE_NAME}", cas_store: "CAS" }}],
@@ -236,3 +244,71 @@ fn remove_at_exit(directory: &Path) {
 
 #[cfg(not(unix))]
 fn remove_at_exit(_directory: &Path) {}
+
+/// An endpoint that forwards to `endpoint`, a `grpc://` URI, delaying the data in each direction by
+/// half of `round_trip`, as a distant service would.
+///
+/// The proxy reads whatever arrives straight away, and only delays forwarding it, so TCP flow
+/// control between the proxy and either end doesn't limit throughput: only the latency, and the
+/// flow control and concurrency of HTTP/2 and gRPC, do. It runs on the calling Tokio runtime, and
+/// stops with it.
+pub(crate) async fn with_latency(endpoint: &str, round_trip: std::time::Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let upstream = endpoint
+        .strip_prefix("grpc://")
+        .expect("the endpoint is a grpc:// URI")
+        .to_owned();
+    let one_way = round_trip / 2;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the proxy can listen on localhost");
+    let address = listener.local_addr().expect("the proxy has an address");
+
+    async fn forward(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        delay: std::time::Duration,
+    ) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let read = async move {
+            let mut buffer = vec![0; 256 * 1024];
+            while let Ok(read @ 1..) = from.read(&mut buffer).await {
+                let due = tokio::time::Instant::now() + delay;
+                if sender.send((due, buffer[..read].to_vec())).is_err() {
+                    break;
+                }
+            }
+        };
+        let write = async move {
+            while let Some((due, data)) = receiver.recv().await {
+                tokio::time::sleep_until(due).await;
+                if to.write_all(&data).await.is_err() {
+                    return;
+                }
+            }
+            let _ = to.shutdown().await;
+        };
+        tokio::join!(read, write);
+    }
+
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                tokio::join!(
+                    forward(client_read, server_write, one_way),
+                    forward(server_read, client_write, one_way),
+                );
+            });
+        }
+    });
+    format!("grpc://{address}")
+}
