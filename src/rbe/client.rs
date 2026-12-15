@@ -29,17 +29,13 @@ use tonic::{Code, Status};
 /// tonic's clients on the messages they receive.
 const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
-/// The limit on the total size of a batch request or response, when the server sets none. Razel
-/// also keeps to it when the server allows more, since that's as large a message as it accepts.
+/// The limit on the size of a batch request or response, when the server sets none. Razel also
+/// keeps to it when the server allows more, since that's as large a message as it accepts.
 const DEFAULT_MAX_BATCH_TOTAL_SIZE: usize = MAX_MESSAGE_SIZE;
 
 /// How many `FindMissingBlobs` requests [`RemoteClient::find_missing_blobs`] makes at once, when it
 /// has more digests than fit in one.
 const MAX_CONCURRENT_LOOKUPS: usize = CONNECTIONS;
-
-/// What each blob adds to the size of a batch request or response besides its contents: its digest,
-/// its status, and their framing. This overestimates, to keep batches within the limit.
-const BATCH_OVERHEAD_PER_BLOB: usize = 256;
 
 // Throughput to a distant service is at most the data in flight (sent, but not yet acknowledged)
 // per round trip, so reaching 10 Gbit/s over a 200 ms round trip takes 250 MB in flight. These
@@ -220,7 +216,11 @@ impl RemoteClient {
             .await
     }
 
-    /// The most that the blobs of one batch request or response may total.
+    /// The largest batch request or response, encoded.
+    ///
+    /// REAPI limits the total size of a batch's blobs to the server's `max_batch_total_size_bytes`,
+    /// but servers such as Buildbarn set it to their limit on the size of a message, which holds
+    /// more than the blobs. So razel keeps whole messages within it.
     async fn max_batch_total_size(&self) -> Result<usize, Status> {
         let server_limit = self
             .capabilities()
@@ -508,31 +508,20 @@ impl RemoteClient {
             return Ok(());
         }
         let missing = self.find_missing_blobs(blobs.keys().cloned()).await?;
-        let limit = self.max_batch_total_size().await?;
-
-        let mut batches = Vec::new();
-        let mut streamed = Vec::new();
-        let mut batch = Vec::new();
-        let mut batch_size = 0;
-        for digest in missing {
-            let Some(data) = blobs.get(&digest) else {
-                continue;
-            };
-            let size = data.len() + BATCH_OVERHEAD_PER_BLOB;
-            if size > limit {
-                streamed.push((digest, data.clone()));
-                continue;
-            }
-            if batch_size + size > limit {
-                batches.push(std::mem::take(&mut batch));
-                batch_size = 0;
-            }
-            batch_size += size;
-            batch.push((digest, data.clone()));
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
-        }
+        let empty_request = reapi::BatchUpdateBlobsRequest {
+            instance_name: self.instance_name.to_string(),
+            requests: Vec::new(),
+            digest_function: self.digest_function().await?.into(),
+        };
+        let missing = missing.into_iter().filter_map(|digest| {
+            let data = blobs.get(&digest)?.clone();
+            Some((digest, data))
+        });
+        let (batches, streamed) = batches(
+            missing,
+            empty_request.encoded_len(),
+            self.max_batch_total_size().await?,
+        );
 
         let batches = batches
             .into_iter()
@@ -698,6 +687,46 @@ fn buffer_for(digest: &Digest) -> Result<Vec<u8>, Status> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(size).map_err(|_| too_large())?;
     Ok(buffer)
+}
+
+/// Splits `blobs` into the batches of `BatchUpdateBlobs` requests that each encode to at most
+/// `limit` bytes, given that a request without blobs encodes to `overhead` bytes, and the blobs
+/// that don't fit in a request alone, for ByteStream.
+#[allow(clippy::type_complexity)]
+fn batches(
+    blobs: impl IntoIterator<Item = (Digest, Bytes)>,
+    overhead: usize,
+    limit: usize,
+) -> (Vec<Vec<(Digest, Bytes)>>, Vec<(Digest, Bytes)>) {
+    use prost::encoding::{encoded_len_varint, key_len, message};
+
+    let mut batches = Vec::new();
+    let mut streamed = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = overhead;
+    for (digest, data) in blobs {
+        // The encoded size of the blob's entry in field 2, `requests`, of the request: a
+        // `Request` of its digest (field 1) and its data (field 2), which is never empty.
+        let entry = message::encoded_len(1, &digest)
+            + key_len(2)
+            + encoded_len_varint(data.len() as u64)
+            + data.len();
+        let entry = key_len(2) + encoded_len_varint(entry as u64) + entry;
+        if overhead + entry > limit {
+            streamed.push((digest, data));
+            continue;
+        }
+        if size + entry > limit {
+            batches.push(std::mem::take(&mut batch));
+            size = overhead;
+        }
+        size += entry;
+        batch.push((digest, data));
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    (batches, streamed)
 }
 
 /// Splits `digests` into the lists of digests of requests that each encode to at most `limit`
@@ -1337,6 +1366,81 @@ mod tests {
             }
         }
         assert!(lookups([], overhead, MAX_MESSAGE_SIZE).is_empty());
+    }
+
+    #[test]
+    fn batches_stay_within_the_message_size_limit() {
+        let request = |instance_name: &str, blobs: &[(Digest, Bytes)]| {
+            reapi::BatchUpdateBlobsRequest {
+                instance_name: instance_name.to_owned(),
+                requests: blobs
+                    .iter()
+                    .map(
+                        |(digest, data)| reapi::batch_update_blobs_request::Request {
+                            digest: Some(digest.clone()),
+                            data: data.to_vec(),
+                            ..Default::default()
+                        },
+                    )
+                    .collect(),
+                digest_function: DigestFunction::Sha256.into(),
+            }
+            .encoded_len()
+        };
+        let blob = |size: usize| {
+            let data = Bytes::from(vec![7; size]);
+            (sha256(&data), data)
+        };
+
+        // A long instance name leaves too little room in a message for a blob that would
+        // otherwise fit, so ByteStream uploads it.
+        let instance_name = "i".repeat(1024);
+        let overhead = request(&instance_name, &[]);
+        let large = blob(MAX_MESSAGE_SIZE - 256);
+        assert!(request("", std::slice::from_ref(&large)) <= MAX_MESSAGE_SIZE);
+        assert!(request(&instance_name, std::slice::from_ref(&large)) > MAX_MESSAGE_SIZE);
+        let (batched, streamed) = batches([large.clone()], overhead, MAX_MESSAGE_SIZE);
+        assert!(batched.is_empty());
+        assert_eq!(streamed, std::slice::from_ref(&large));
+        let (batched, streamed) = batches([large.clone()], request("", &[]), MAX_MESSAGE_SIZE);
+        assert_eq!(batched, [vec![large]]);
+        assert!(streamed.is_empty());
+
+        // Batches are as full as they can be, and no fuller.
+        let blobs = [1, 1000, 3000, 10, 5000, 4000, 100, 20_000, 2000]
+            .map(blob)
+            .to_vec();
+        for limit in [
+            overhead + 1,
+            overhead + 1100,
+            overhead + 5100,
+            10_000,
+            100_000,
+        ] {
+            let (batched, streamed) = batches(blobs.clone(), overhead, limit);
+            for blob in &streamed {
+                assert!(
+                    request(&instance_name, std::slice::from_ref(blob)) > limit,
+                    "{limit}"
+                );
+            }
+            for (index, batch) in batched.iter().enumerate() {
+                assert!(!batch.is_empty());
+                assert!(request(&instance_name, batch) <= limit, "{limit}");
+                // The next batch's first blob didn't fit in this one.
+                if let Some(next) = batched.get(index + 1) {
+                    let fuller = [&batch[..], &next[..1]].concat();
+                    assert!(request(&instance_name, &fuller) > limit, "{limit}");
+                }
+            }
+            // Every blob once, and the batched ones in order.
+            let mut all = batched.concat();
+            let mut expected = blobs.clone();
+            expected.retain(|blob| !streamed.contains(blob));
+            assert_eq!(all, expected, "{limit}");
+            all.extend(streamed);
+            assert_eq!(all.len(), blobs.len());
+        }
     }
 
     #[tokio::test]
