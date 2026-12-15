@@ -362,6 +362,13 @@ impl<'a> ConfiguredEnvironment<'a> {
     /// be created before reading starts, as a reader only gets the targets traversed after it is
     /// created; evaluation creates them all before reading any.
     pub(crate) async fn new(analysis: Analysis<'a>) -> Self {
+        Self::with_universe(analysis, analysis.walk_universe()).await
+    }
+
+    /// An environment whose universe is `universe`: `analysis`'s traversal of its universe, which
+    /// a command may check as it is traversed. Patterns read errors in it as they do traversal
+    /// errors.
+    pub(crate) async fn with_universe(analysis: Analysis<'a>, universe: CqueryStream<'a>) -> Self {
         let apparent = analysis
             .universe
             .iter()
@@ -395,12 +402,7 @@ impl<'a> ConfiguredEnvironment<'a> {
         }
         Self {
             analysis,
-            universe: Dispatch::new(
-                analysis
-                    .walk_universe()
-                    .map(|result| result.map(Arc::new))
-                    .boxed(),
-            ),
+            universe: Dispatch::new(universe.map(|result| result.map(Arc::new)).boxed()),
             repositories: Arc::new(repositories),
         }
     }
@@ -546,7 +548,7 @@ impl<'a> QueryEnvironment<'a> for ConfiguredEnvironment<'a> {
 
 impl<'a> Analysis<'a> {
     /// Traverses and analyzes the configured closure of the universe's patterns.
-    fn walk_universe(&self) -> CqueryStream<'a> {
+    pub(crate) fn walk_universe(&self) -> CqueryStream<'a> {
         let analysis = *self;
         let roots = async_stream::stream! {
             for pattern in analysis.universe {

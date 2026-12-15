@@ -417,6 +417,40 @@ fn tool_aliases_name_the_tool_by_the_attribute_or_the_actual_target() {
 }
 
 #[test]
+fn analysis_errors_anywhere_in_the_universe_fail_the_query() {
+    // Like Bazel, every compatible target that the patterns reach is analyzed, so an invalid one
+    // fails the query even when none of its actions would be written: through a generated file,
+    // a tool, a filter, or a set operation that removes it.
+    for query in [
+        "//bad:no_command.txt",
+        "//bad:no_command except //bad:no_command",
+        "mnemonic(Nothing, //bad:no_command)",
+        "//bad:no_command.txt + //:tool",
+        // As in cquery, results stream, so the valid target's actions may come first.
+        "//bad:uses_no_command",
+    ] {
+        let output = aquery(&["--output=commands", query]);
+        assert_eq!(output.status.code(), Some(1), "{query}");
+        assert!(
+            stderr(&output).starts_with(
+                "Error: in cmd attribute of genrule rule @@//bad:no_command: missing value for \
+                 `cmd` attribute"
+            ),
+            "{query}: {}",
+            stderr(&output)
+        );
+    }
+
+    // Like Bazel, analysis skips targets that are incompatible with the target platform.
+    let output = aquery(&["--platforms=//:red_platform", "//incompatible:all"]);
+    assert_eq!(stdout(&output), "");
+
+    // Targets that razel can't analyze yet only fail the query when their actions are written.
+    let output = aquery(&["//unsupported:empty except //unsupported:empty"]);
+    assert_eq!(stdout(&output), "");
+}
+
+#[test]
 fn genrule_errors_match_bazel() {
     for (target, error) in [
         (

@@ -331,6 +331,18 @@ struct Provided {
     executable: Option<Artifact>,
 }
 
+/// An error for something that razel can't analyze yet, unlike an error in what it analyzes.
+#[derive(Debug)]
+struct Unsupported(String);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
 /// Why a configured target is incompatible with the target platform: it lacks constraints itself,
 /// or depends on an incompatible target. Each target links to its dependency's incompatibility
 /// rather than copying it, so a chain of N incompatible targets holds N links in all.
@@ -338,15 +350,23 @@ struct Provided {
 struct Incompatible {
     label: CanonicalLabel<'static>,
     configuration: ConfigurationKind,
-    reason: IncompatibleReason,
+    /// The incompatible dependency that is responsible, unless the target lacks constraints
+    /// itself.
+    dependency: Option<Arc<Incompatible>>,
+    /// The constraint values that the target at the end of the chain lacks, shared along it.
+    unsatisfied: Arc<[CanonicalLabel<'static>]>,
 }
 
-#[derive(Clone, Debug)]
-enum IncompatibleReason {
-    /// The constraint values of its `target_compatible_with` that the target platform lacks.
-    Unsatisfied(Arc<[CanonicalLabel<'static>]>),
-    /// The incompatible dependency that is responsible.
-    Dependency(Arc<Incompatible>),
+impl Drop for Incompatible {
+    /// The default drop frees each link from inside its dependent's drop, nesting a call per
+    /// link, so a long enough chain overflows the stack. Instead, free the links that this one
+    /// solely owns in a loop.
+    fn drop(&mut self) {
+        let mut dependency = self.dependency.take();
+        while let Some(mut link) = dependency.and_then(Arc::into_inner) {
+            dependency = link.dependency.take();
+        }
+    }
 }
 
 impl Incompatible {
@@ -359,7 +379,8 @@ impl Incompatible {
         Self {
             label: label.clone(),
             configuration,
-            reason: IncompatibleReason::Dependency(dependency),
+            unsatisfied: dependency.unsatisfied.clone(),
+            dependency: Some(dependency),
         }
     }
 
@@ -369,28 +390,23 @@ impl Incompatible {
         Self {
             label: label.clone(),
             configuration,
-            reason: self.reason.clone(),
+            dependency: self.dependency.clone(),
+            unsatisfied: self.unsatisfied.clone(),
         }
     }
 
-    /// The targets from this one to the one that lacks constraints itself, and the constraints.
-    fn chain(&self) -> (Vec<&Self>, &[CanonicalLabel<'static>]) {
+    /// The targets from this one to the one that lacks constraints itself.
+    fn chain(&self) -> Vec<&Self> {
         let mut chain = vec![self];
-        let mut next = self;
-        loop {
-            match &next.reason {
-                IncompatibleReason::Dependency(dependency) => {
-                    next = dependency;
-                    chain.push(next);
-                }
-                IncompatibleReason::Unsatisfied(constraints) => return (chain, constraints),
-            }
+        while let Some(dependency) = &chain[chain.len() - 1].dependency {
+            chain.push(dependency);
         }
+        chain
     }
 
     /// The error for an incompatible target that was explicitly requested, as Bazel reports it.
     fn requested_error(&self, configurations: &Configurations) -> anyhow::Error {
-        let (chain, unsatisfied) = self.chain();
+        let chain = self.chain();
         let mut message = format!(
             "Target {} is incompatible and cannot be built, but was explicitly requested.\n\
              Dependency chain:",
@@ -410,7 +426,7 @@ impl Incompatible {
         message.push_str(&format!(
             "   <-- target platform ({platform}) didn't satisfy constraint"
         ));
-        match unsatisfied {
+        match &self.unsatisfied[..] {
             [constraint] => message.push_str(&format!(" {constraint}")),
             constraints => message.push_str(&format!(
                 "s [{}]",
@@ -494,9 +510,31 @@ impl<'a> ActionAnalysis<'a> {
                 "alias" | "config_setting" | "constraint_setting" | "constraint_value"
                 | "filegroup" | "platform",
             ) => Ok(Vec::new()),
-            _ => anyhow::bail!(
+            _ => Err(Unsupported(format!(
                 "aquery does not support the actions of {kind} rules yet, such as `{label}`"
-            ),
+            ))
+            .into()),
+        }
+    }
+
+    /// Checks that `target` analyzes into its actions, unless it is incompatible with the target
+    /// platform, whose targets Bazel doesn't analyze. Targets that razel can't analyze yet pass,
+    /// as only writing their actions needs them.
+    async fn check(self, target: &ConfiguredTarget) -> anyhow::Result<()> {
+        if self
+            .incompatibility(
+                target.target.label.clone(),
+                target.configuration,
+                &mut Vec::new(),
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        match self.actions(target).await {
+            Err(error) if error.is::<Unsupported>() => Ok(()),
+            result => result.map(drop),
         }
     }
 
@@ -581,7 +619,8 @@ impl<'a> ActionAnalysis<'a> {
                     return Ok(Some(Incompatible {
                         label: label.clone(),
                         configuration,
-                        reason: IncompatibleReason::Unsatisfied(incompatibility.unsatisfied.into()),
+                        dependency: None,
+                        unsatisfied: incompatibility.unsatisfied.into(),
                     }));
                 }
             }
@@ -722,10 +761,11 @@ impl<'a> ActionAnalysis<'a> {
                     executable,
                 })
             }
-            _ => anyhow::bail!(
+            _ => Err(Unsupported(format!(
                 "razel cannot tell the files of {} rules yet, such as `{label}`",
                 rule.rule_class().display_name(),
-            ),
+            ))
+            .into()),
         }
     }
 
@@ -808,9 +848,10 @@ impl<'a> ActionAnalysis<'a> {
                 )
             })?;
         if attributes.boolean("heuristic_label_expansion")? {
-            anyhow::bail!(
+            return Err(Unsupported(format!(
                 "heuristic_label_expansion is not supported by aquery yet, as used by `{label}`"
-            );
+            ))
+            .into());
         }
 
         let repository = self.analysis.workspace.repository(&label.repo).await?;
@@ -1280,8 +1321,24 @@ where
             }
         }
     }
+    // Like Bazel, analyze every compatible target of the universe, not just those whose actions
+    // are written, so that an invalid target fails the query wherever it is. Each target is
+    // checked as the universe is traversed, so evaluation stays lazy, and its actions are
+    // dropped, so the targets whose actions are written are analyzed again rather than kept.
+    let universe = analysis
+        .walk_universe()
+        .map(move |result| async move {
+            let target = result?;
+            actions
+                .check(&target)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            Ok(target)
+        })
+        .buffered(ANALYSIS_CONCURRENCY)
+        .boxed();
     let scope = Scope::new(ActionEnvironment {
-        configured: ConfiguredEnvironment::new(analysis).await,
+        configured: ConfiguredEnvironment::with_universe(analysis, universe).await,
     });
     let targets = scope.eval(&ast.inner, Order::Any);
 
@@ -1289,8 +1346,9 @@ where
     // Incompatible targets are skipped, so they have no actions.
     let mut analyzed = targets
         .map(|target| async move {
-            let target =
-                target.map_err(|error| anyhow::anyhow!("Aquery evaluation error: {error}"))?;
+            // Like Bazel's, evaluation errors read the same as analysis errors, which the
+            // universe's traversal reports among them.
+            let target = target.map_err(|error| anyhow::anyhow!(error))?;
             let label = target.target.label.clone();
             let target_actions = match actions
                 .incompatibility(label, target.configuration, &mut Vec::new())
@@ -1441,35 +1499,66 @@ mod tests {
         let root = Arc::new(Incompatible {
             label: label("root"),
             configuration: ConfigurationKind::Target,
-            reason: IncompatibleReason::Unsatisfied(vec![label("constraint")].into()),
+            dependency: None,
+            unsatisfied: vec![label("constraint")].into(),
         });
+        let extend = |dependency, index: usize| {
+            Arc::new(Incompatible::through(
+                dependency,
+                &label(&format!("dependent{index}")),
+                ConfigurationKind::Target,
+            ))
+        };
         // A long chain of dependents holds one link each, rather than a copy of the chain.
         let mut chain = root.clone();
         for index in 0..2000 {
-            chain = Arc::new(Incompatible::through(
-                chain,
-                &label(&format!("dependent{index}")),
-                ConfigurationKind::Target,
-            ));
+            chain = extend(chain, index);
         }
         assert_eq!(Arc::strong_count(&root), 2);
-        let (targets, unsatisfied) = chain.chain();
+        let targets = chain.chain();
         assert_eq!(targets.len(), 2001);
         assert_eq!(targets[0].label.name(), "dependent1999");
         assert_eq!(targets[2000].label.name(), "root");
-        assert_eq!(unsatisfied, [label("constraint")]);
+        assert_eq!(chain.unsatisfied[..], [label("constraint")]);
 
         // A generated file stands in for its rule at the start of the chain.
         let file = root.instead(&label("file.txt"), ConfigurationKind::Target);
-        let (targets, unsatisfied) = file.chain();
         assert_eq!(
-            targets
+            file.chain()
                 .iter()
                 .map(|target| target.label.name())
                 .collect::<Vec<_>>(),
             ["file.txt"]
         );
-        assert_eq!(unsatisfied, [label("constraint")]);
+        assert_eq!(file.unsatisfied[..], [label("constraint")]);
+
+        // Two chains that share their first 100,000 links. Dropping one recursively would
+        // overflow this stack, and the other keeps the links they share.
+        let mut shared = root.clone();
+        for index in 0..100_000 {
+            shared = extend(shared, index);
+        }
+        let kept = extend(shared.clone(), 100_000);
+        let mut dropped = shared;
+        for index in 100_001..200_000 {
+            dropped = extend(dropped, index);
+        }
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || drop(dropped))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(kept.chain().len(), 100_002);
+        drop(chain);
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || drop(kept))
+            .unwrap()
+            .join()
+            .unwrap();
+        // Every link that held the root is gone.
+        assert_eq!(Arc::strong_count(&root), 1);
     }
 
     #[test]

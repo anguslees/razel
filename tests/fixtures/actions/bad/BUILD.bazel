@@ -14,3 +14,11 @@ genrule(
     name = "no_command",
     outs = ["no_command.txt"],
 )
+
+# Valid itself, but its tool isn't.
+genrule(
+    name = "uses_no_command",
+    outs = ["uses_no_command.txt"],
+    cmd = "touch $@",
+    tools = [":no_command"],
+)
