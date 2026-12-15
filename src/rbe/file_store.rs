@@ -62,8 +62,17 @@ enum Node {
 /// How far a lookup has got: a directory, and the directories above it, for `..`.
 #[derive(Clone)]
 struct Cursor {
-    parents: Vec<Arc<Directory>>,
+    /// The directories above, outermost first, each with the name in it of the next directory.
+    parents: Vec<(Arc<Directory>, String)>,
     directory: Arc<Directory>,
+}
+
+impl Cursor {
+    /// The directory's real path: its path from the root of the tree, without symbolic links.
+    fn real_path(&self) -> String {
+        let names = self.parents.iter().map(|(_, name)| name.as_str());
+        names.collect::<Vec<_>>().join("/")
+    }
 }
 
 /// What a path names.
@@ -170,25 +179,33 @@ impl CasFileStore {
     }
 
     /// Resolves `path` from `cursor`, following symbolic links.
+    ///
+    /// As in a file system, an empty component or `.` names the directory before it, and `..`
+    /// the one above. Any component after a file's name, even an empty one, makes the path not
+    /// a file's: so `file/` and `file/.` are not the file, but below it.
     async fn resolve(&self, mut cursor: Cursor, path: &str) -> Result<Resolved, Unresolved> {
         // The components left to resolve, last first.
-        let mut pending: Vec<String> = components(path).rev().map(str::to_owned).collect();
+        let mut pending: Vec<String> = components(path);
         let mut symlinks = 0;
+        // The cursor is always at a directory here: resolution ends at a file.
         while let Some(name) = pending.pop() {
-            if name == ".." {
-                // As in a file system, the root is its own parent.
-                if let Some(parent) = cursor.parents.pop() {
-                    cursor.directory = parent;
+            match name.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    // As in a file system, the root is its own parent.
+                    if let Some((parent, _)) = cursor.parents.pop() {
+                        cursor.directory = parent;
+                    }
+                    continue;
                 }
-                continue;
+                _ => {}
             }
             match cursor.directory.entries.get(&name) {
                 None => return Err(Unresolved::NotFound),
                 Some(Node::Directory(digest)) => {
                     let child = self.directory(digest).await.map_err(Unresolved::Fetch)?;
-                    cursor
-                        .parents
-                        .push(std::mem::replace(&mut cursor.directory, child));
+                    let parent = std::mem::replace(&mut cursor.directory, child);
+                    cursor.parents.push((parent, name));
                 }
                 Some(Node::File {
                     digest,
@@ -210,8 +227,12 @@ impl CasFileStore {
                     if target.starts_with('/') {
                         return Err(Unresolved::AbsoluteSymlink(target.clone()));
                     }
+                    // As in a file system, an empty target names nothing.
+                    if target.is_empty() {
+                        return Err(Unresolved::NotFound);
+                    }
                     // A relative target is relative to the directory containing the link.
-                    pending.extend(components(target).rev().map(str::to_owned));
+                    pending.extend(components(target));
                 }
             }
         }
@@ -242,10 +263,9 @@ fn fetch_error(status: Status, what: &str, digest: &Digest) -> io::Error {
     }
 }
 
-/// The components of a path, without empty ones and `.`.
-fn components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
-    path.split('/')
-        .filter(|component| !matches!(*component, "" | "."))
+/// The components of a path, last first, for [`CasFileStore::resolve`] to pop.
+fn components(path: &str) -> Vec<String> {
+    path.split('/').rev().map(str::to_owned).collect()
 }
 
 impl Directory {
@@ -322,26 +342,28 @@ impl FileStore for CasFileStore {
                 ));
             };
             // Entries are sorted by name. Symbolic links are listed as what they lead to, and
-            // broken links as files.
-            let entries = cursor.directory.entries.iter().map(|(name, node)| {
-                let cursor = cursor.clone();
-                async move {
-                    let is_directory = match node {
-                        Node::File { .. } => false,
-                        Node::Directory(_) => true,
-                        Node::Symlink(_) => match self.resolve(cursor, name).await {
-                            Ok(resolved) => matches!(resolved, Resolved::Directory(_)),
+            // broken links as files. Links to directories have those directories' real paths.
+            let cursor = &cursor;
+            let entries = cursor
+                .directory
+                .entries
+                .iter()
+                .map(|(name, node)| async move {
+                    let name = name.clone();
+                    Ok(match node {
+                        Node::File { .. } => DirEntry::File(name),
+                        Node::Directory(_) => DirEntry::Directory(name),
+                        Node::Symlink(_) => match self.resolve(cursor.clone(), &name).await {
+                            Ok(Resolved::Directory(target)) => DirEntry::DirectoryLink {
+                                real_path: target.real_path(),
+                                name,
+                            },
+                            Ok(Resolved::File { .. }) => DirEntry::File(name),
                             Err(Unresolved::Fetch(error)) => return Err(error),
-                            Err(_) => false,
+                            Err(_) => DirEntry::File(name),
                         },
-                    };
-                    Ok(if is_directory {
-                        DirEntry::Directory(name.clone())
-                    } else {
-                        DirEntry::File(name.clone())
                     })
-                }
-            });
+                });
             future::try_join_all(entries).await
         }
         .boxed()
@@ -462,12 +484,15 @@ mod tests {
         Ok(contents)
     }
 
+    /// The names of `entries`, with a `/` after directories' names, and real paths after
+    /// links to directories.
     fn names(entries: &[DirEntry]) -> Vec<String> {
         entries
             .iter()
             .map(|entry| match entry {
                 DirEntry::File(name) => name.clone(),
                 DirEntry::Directory(name) => format!("{name}/"),
+                DirEntry::DirectoryLink { name, real_path } => format!("{name}/ -> //{real_path}"),
             })
             .collect()
     }
@@ -586,7 +611,10 @@ mod tests {
             Input::Symlink("to_dir", "real"),
             Input::Symlink("real/sub/up", "../file.txt"),
             Input::Symlink("real/sub/chain", "../../to_dir/sub/up"),
+            Input::Symlink("real/sub/back", "../../to_dir"),
+            Input::Symlink("real/sub/self", "."),
             Input::Symlink("dangling", "nowhere"),
+            Input::Symlink("empty", ""),
             Input::Symlink("absolute", "/etc/hosts"),
             Input::Symlink("loop_a", "loop_b"),
             Input::Symlink("loop_b", "loop_a"),
@@ -617,10 +645,28 @@ mod tests {
         assert_eq!(
             names(&store.read_dir("").await.unwrap()),
             [
-                "absolute", "dangling", "loop_a", "loop_b", "real/", "to_dir/", "to_file"
+                "absolute",
+                "dangling",
+                "empty",
+                "loop_a",
+                "loop_b",
+                "real/",
+                "to_dir/ -> //real",
+                "to_file"
             ]
         );
-        for path in ["dangling", "absolute"] {
+        // Links list the real paths of the directories they lead to, through other links too.
+        assert_eq!(
+            names(&store.read_dir("to_dir/sub").await.unwrap()),
+            [
+                "back/ -> //real",
+                "chain",
+                "nested.txt",
+                "self/ -> //real/sub",
+                "up"
+            ]
+        );
+        for path in ["dangling", "absolute", "empty"] {
             assert_eq!(
                 store.read_file(path).await.unwrap_err().kind(),
                 ErrorKind::NotFound,
@@ -631,6 +677,67 @@ mod tests {
         assert!(
             error.to_string().contains("too many symbolic links"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paths_that_end_in_directory_names_need_directories() {
+        let store = store(&[
+            Input::File("dir/real.txt", b"paths_that_end_in_directory_names"),
+            Input::Symlink("to_file", "dir/real.txt"),
+            Input::Symlink("to_file_slash", "dir/real.txt/"),
+            Input::Symlink("to_file_dot", "dir/real.txt/."),
+            Input::Symlink("to_dir_slash", "dir/"),
+            Input::Symlink("to_dir_dot", "dir/."),
+        ])
+        .await;
+
+        for path in ["dir/real.txt", "to_file", "./dir//real.txt"] {
+            assert!(store.read_file(path).await.is_ok(), "{path}");
+        }
+        for path in [
+            "dir/real.txt/",
+            "dir/real.txt/.",
+            "dir/real.txt//",
+            "dir/real.txt/..",
+            "to_file/",
+            "to_file/.",
+            "to_file_slash",
+            "to_file_dot",
+        ] {
+            assert_eq!(
+                store.read_file(path).await.unwrap_err().kind(),
+                ErrorKind::NotADirectory,
+                "{path}"
+            );
+            assert_eq!(
+                store.read_dir(path).await.unwrap_err().kind(),
+                ErrorKind::NotADirectory,
+                "{path}"
+            );
+        }
+        for path in [
+            "dir/",
+            "dir/.",
+            "dir//",
+            "to_dir_slash",
+            "to_dir_dot/",
+            ".",
+            "",
+        ] {
+            assert!(store.read_dir(path).await.is_ok(), "{path}");
+        }
+        // Links to files with directory suffixes are broken, so listed as files.
+        assert_eq!(
+            names(&store.read_dir("").await.unwrap()),
+            [
+                "dir/",
+                "to_dir_dot/ -> //dir",
+                "to_dir_slash/ -> //dir",
+                "to_file",
+                "to_file_dot",
+                "to_file_slash"
+            ]
         );
     }
 
