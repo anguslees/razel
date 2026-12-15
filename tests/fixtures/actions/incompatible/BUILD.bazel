@@ -1,0 +1,6 @@
+# Invalid, but only for platforms with the blue constraint, so analysis skips it on others.
+genrule(
+    name = "blue_no_command",
+    outs = ["blue_no_command.txt"],
+    target_compatible_with = ["//:blue"],
+)

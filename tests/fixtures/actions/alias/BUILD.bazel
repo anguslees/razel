@@ -1,0 +1,22 @@
+# A tool reached through two aliases. Like Bazel, $(location) names it by the label in `tools`
+# or by the target at the end of the chain, but not by an alias in the middle.
+alias(
+    name = "inner",
+    actual = "//:tool",
+)
+
+alias(
+    name = "outer",
+    actual = ":inner",
+)
+
+[genrule(
+    name = "uses_" + name,
+    outs = ["uses_" + name + ".txt"],
+    cmd = "$(location " + label + ") > $@",
+    tools = [":outer"],
+) for name, label in [
+    ("outer", ":outer"),
+    ("inner", ":inner"),
+    ("tool", "//:tool"),
+]]

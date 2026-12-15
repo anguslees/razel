@@ -9,14 +9,19 @@ use std::sync::Arc;
 use tracing_indicatif::IndicatifLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod actions;
+mod aquery;
 mod bazel;
 mod bep;
 mod cquery;
+mod make_variables;
 mod query;
+mod query_engine;
 mod query_syntax;
 mod shared_error;
 mod starlark;
 mod startup;
+mod stream_dispatch;
 pub mod stream_tee;
 mod workspace;
 
@@ -84,6 +89,8 @@ pub enum Commands {
     Query(QueryArgs),
     /// Queries the configured target graph
     Cquery(CqueryArgs),
+    /// Queries the action graph
+    Aquery(AqueryArgs),
     /// Removes output files, of which razel writes none yet
     Clean(CleanArgs),
     /// Stops the server, which razel doesn't have
@@ -144,8 +151,6 @@ pub struct ShutdownArgs {
 /// Options of every query command, like Bazel's `CommonQueryOptions`.
 #[derive(Args, Debug)]
 pub struct CommonQueryArgs {
-    #[arg(long, value_enum, default_value_t = QueryOutput::Label)]
-    output: QueryOutput,
     #[arg(required_unless_present = "query_file", num_args = 1..)]
     query: Vec<String>,
     #[arg(long = "query_file", conflicts_with = "query")]
@@ -174,6 +179,8 @@ impl CommonQueryArgs {
 pub struct QueryArgs {
     #[command(flatten)]
     query: CommonQueryArgs,
+    #[arg(long, value_enum, default_value_t = QueryOutput::Label)]
+    output: QueryOutput,
     /// How to order the results
     #[arg(long = "order_output", value_enum, default_value_t = OrderOutput::Auto)]
     order_output: OrderOutput,
@@ -183,6 +190,20 @@ pub struct QueryArgs {
 pub struct CqueryArgs {
     #[command(flatten)]
     query: CommonQueryArgs,
+    #[arg(long, value_enum, default_value_t = QueryOutput::Label)]
+    output: QueryOutput,
+    #[command(flatten)]
+    build: BuildOptions,
+}
+
+#[derive(Args, Debug)]
+pub struct AqueryArgs {
+    #[command(flatten)]
+    query: CommonQueryArgs,
+    #[arg(long, value_enum, default_value_t = aquery::AqueryOutput::Text)]
+    output: aquery::AqueryOutput,
+    #[command(flatten)]
+    aquery: aquery::AqueryOptions,
     #[command(flatten)]
     build: BuildOptions,
 }
@@ -286,7 +307,7 @@ fn host_cpu_defaults_use_bazel_names() {
 
 #[test]
 fn build_boolean_flags_accept_bazel_spellings() {
-    for command in ["build", "test", "run", "cquery"] {
+    for command in ["build", "test", "run", "cquery", "aquery"] {
         for (value, expected) in [
             ("true", true),
             ("T", true),
@@ -312,6 +333,7 @@ fn build_boolean_flags_accept_bazel_spellings() {
                     | Commands::Test { options, .. }
                     | Commands::Run { options, .. } => options,
                     Commands::Cquery(args) => args.build,
+                    Commands::Aquery(args) => args.build,
                     _ => unreachable!(),
                 };
                 assert_eq!(
@@ -336,11 +358,9 @@ fn verify_cli() {
     assert!(matches!(
         cli.command,
         Commands::Query(QueryArgs {
-            query: CommonQueryArgs {
-                output: QueryOutput::Label,
-                ..
-            },
+            output: QueryOutput::Label,
             order_output: OrderOutput::Auto,
+            ..
         })
     ));
 
@@ -355,15 +375,26 @@ fn verify_cli() {
     assert!(matches!(
         cli.command,
         Commands::Query(QueryArgs {
-            query: CommonQueryArgs {
-                output: QueryOutput::LabelKind,
-                ..
-            },
+            output: QueryOutput::LabelKind,
             order_output: OrderOutput::No,
+            ..
         })
     ));
-    // Like Bazel, cquery has no --order_output.
-    assert!(Cli::try_parse_from(["razel", "cquery", "--order_output=no", "//:all"]).is_err());
+    // Like Bazel, cquery and aquery have no --order_output.
+    for command in ["cquery", "aquery"] {
+        assert!(Cli::try_parse_from(["razel", command, "--order_output=no", "//:all"]).is_err());
+    }
+    // Each query command has its own outputs.
+    assert!(Cli::try_parse_from(["razel", "aquery", "--output=label", "//:all"]).is_err());
+    assert!(Cli::try_parse_from(["razel", "cquery", "--output=text", "//:all"]).is_err());
+    let cli = Cli::try_parse_from(["razel", "aquery", "--output=summary", "//:all"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Aquery(AqueryArgs {
+            output: aquery::AqueryOutput::Summary,
+            ..
+        })
+    ));
 
     let cli = Cli::try_parse_from([
         "razel",
@@ -379,7 +410,7 @@ fn verify_cli() {
             if cpu == "arm" && defines == [("feature".to_owned(), "on".to_owned())]
     ));
 
-    for command in ["build", "test", "run", "cquery"] {
+    for command in ["build", "test", "run", "cquery", "aquery"] {
         let cli = Cli::try_parse_from([
             "razel",
             command,
@@ -393,6 +424,7 @@ fn verify_cli() {
             | Commands::Test { options, .. }
             | Commands::Run { options, .. } => options,
             Commands::Cquery(args) => args.build,
+            Commands::Aquery(args) => args.build,
             _ => unreachable!(),
         };
         assert_eq!(build.cpu, "arm");
@@ -534,10 +566,13 @@ impl RazelError {
                 Self::CommandLineError(error.into())
             }
             query::QueryError::NotInWorkspace(error) => Self::CommandLineError(error.into()),
+            query::QueryError::Configuration(error) => Self::CommandLineError(error),
             query::QueryError::Environment(error) | query::QueryError::Output(error) => {
                 Self::LocalEnvironmentalError(error.into())
             }
             query::QueryError::Evaluation(error) => Self::QueryFailure(error),
+            // Like Bazel's aquery, which fails the build when analysis or its expression fails.
+            query::QueryError::Analysis(error) => Self::BuildFailure(error),
         }
     }
 
@@ -715,7 +750,7 @@ async fn run() -> Result<(), RazelError> {
                 query::query(
                     &mut stdout,
                     options,
-                    args.query.output,
+                    args.output,
                     args.order_output,
                     &expression,
                 )
@@ -728,11 +763,22 @@ async fn run() -> Result<(), RazelError> {
                     .expression()
                     .await
                     .map_err(RazelError::CommandLineError)?;
-                cquery::cquery(
+                cquery::cquery(&mut stdout, options, &args.build, args.output, &expression)
+                    .await
+                    .map_err(RazelError::from_query)
+            }
+            Commands::Aquery(args) => {
+                let expression = args
+                    .query
+                    .expression()
+                    .await
+                    .map_err(RazelError::CommandLineError)?;
+                aquery::aquery(
                     &mut stdout,
                     options,
                     &args.build,
-                    args.query.output,
+                    args.output,
+                    &args.aquery,
                     &expression,
                 )
                 .await

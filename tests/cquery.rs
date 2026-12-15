@@ -532,6 +532,21 @@ fn exact_patterns_must_name_existing_targets() {
 }
 
 #[test]
+fn invalid_target_platforms_are_command_line_errors() {
+    // Like Bazel, build options that make no configuration are an error on the command line.
+    for (platform, message) in [
+        ("//:tool", "is not a platform rule"),
+        ("//:does_not_exist", "does not exist"),
+        ("//:invalid_color_platform", "multiple values"),
+    ] {
+        let result = output(&["cquery", &format!("--platforms={platform}"), "//:selected"]);
+        assert_eq!(result.status.code(), Some(2), "{platform}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(message), "{platform}: {stderr}");
+    }
+}
+
+#[test]
 fn none_select_branches_leave_attributes_unset() {
     // An optional label without a default is unset, while its select() keys stay dependencies.
     for (args, selected) in [(&[][..], None), (&["--cpu=arm"][..], Some("//:arm.txt"))] {
@@ -869,4 +884,49 @@ fn aliases_query_files_and_multi_token_expressions_are_supported() {
         labels.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
         ["//:selected", "//:tool"]
     );
+}
+
+#[test]
+fn somepath_follows_configured_dependencies() {
+    let somepath = |args: &[&str]| {
+        let result = output(&[&["cquery"][..], args].concat());
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        configured_labels(&result.stdout)
+            .into_iter()
+            .map(|(label, configuration)| (label.to_owned(), configuration.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    fn labels(path: &[(String, String)]) -> Vec<&str> {
+        path.iter().map(|(label, _)| label.as_str()).collect()
+    }
+
+    // Like Bazel's, the path follows the branch of a select() that the configuration takes, so
+    // without it, there is no path.
+    let path = somepath(&["--cpu=arm", "somepath(//:selected, //:arm.txt)"]);
+    assert_eq!(labels(&path), ["//:selected", "//:arm.txt"]);
+    assert_ne!(path[0].1, "null");
+    assert_eq!(path[1].1, "null");
+    assert!(somepath(&["--cpu=x86", "somepath(//:selected, //:arm.txt)"]).is_empty());
+
+    // A path to a tool's file goes through the tool in the exec configuration, whose select()
+    // follows the host CPU.
+    let exec = ["--cpu=arm", "--host_cpu=x86"];
+    let path = somepath(&[&exec[..], &["somepath(//:generated, //:host.txt)"]].concat());
+    assert_eq!(labels(&path), ["//:generated", "//:tool", "//:host.txt"]);
+    assert_ne!(path[1].1, path[0].1);
+    assert!(somepath(&[&exec[..], &["somepath(//:generated, //:target.txt)"]].concat()).is_empty());
+    // `//:tool` is also in the universe in the target configuration, where the path can't reach.
+    let tool = somepath(&[&exec[..], &["somepath(//:generated, //:tool)"]].concat());
+    assert_eq!(tool, path[..2]);
+
+    // Elsewhere than at the top level, somepath() combines like any other expression.
+    let path = somepath(&[
+        "--cpu=arm",
+        "somepath(//:selected, //:arm.txt) + //:generated",
+    ]);
+    assert_eq!(labels(&path), ["//:selected", "//:arm.txt", "//:generated"]);
 }

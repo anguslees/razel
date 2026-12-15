@@ -27,6 +27,8 @@ pub enum RuleClassKind {
 pub enum AttributeType {
     Bool,
     Int,
+    /// Bazel's native tristate, held as an `Int`: 1 for yes, 0 for no and -1 for auto.
+    Tristate,
     IntList,
     String,
     StringList,
@@ -155,6 +157,14 @@ impl AttributeValue {
             [AttributeValuePart::Direct(value)] => Some(value),
             _ => None,
         }
+    }
+
+    /// The select()s of this value.
+    pub fn selectors(&self) -> impl Iterator<Item = &Selector> {
+        self.parts.iter().filter_map(|part| match part {
+            AttributeValuePart::Selector(selector) => Some(selector),
+            AttributeValuePart::Direct(_) => None,
+        })
     }
 
     pub fn into_direct_value(mut self) -> Option<DirectAttributeValue> {
@@ -329,6 +339,23 @@ impl Rule {
         self.attributes[index]
             .as_ref()
             .map(|attribute| &attribute.value)
+    }
+
+    /// The attributes that have a value, explicit or default, with their schemas.
+    pub fn attribute_values(
+        &self,
+    ) -> impl Iterator<Item = (&AttributeSchema, &RuleAttribute)> + Clone {
+        self.rule_class
+            .attributes()
+            .iter()
+            .zip(self.attributes.iter())
+            .filter_map(|(schema, attribute)| Some((schema, attribute.as_ref()?)))
+    }
+
+    /// The schema and value of attribute `name`, if it has a value.
+    pub fn attribute_with_schema(&self, name: &str) -> Option<(&AttributeSchema, &RuleAttribute)> {
+        self.attribute_values()
+            .find(|(schema, _)| schema.name == name)
     }
 
     pub fn is_attribute_explicit(&self, name: &str) -> bool {

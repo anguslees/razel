@@ -80,13 +80,6 @@ static GENRULE: LazyLock<RuleClass> = LazyLock::new(|| {
     );
     outs.mandatory = true;
     outs.allow_empty = Some(false);
-    let mut cmd = attribute(
-        "cmd",
-        AttributeType::String,
-        None,
-        AttributeDependency::NoDependency,
-    );
-    cmd.mandatory = true;
     let mut tools = attribute(
         "tools",
         AttributeType::LabelList,
@@ -94,20 +87,51 @@ static GENRULE: LazyLock<RuleClass> = LazyLock::new(|| {
         AttributeDependency::Dependency,
     );
     tools.transition = AttributeTransition::Exec;
-    native_rule_class(
-        "genrule",
-        vec![
-            attribute(
-                "srcs",
-                AttributeType::LabelList,
-                Some(DirectAttributeValue::LabelList(Vec::new())),
-                AttributeDependency::Dependency,
-            ),
-            tools,
-            outs,
-            cmd,
-        ],
-    )
+    let string = |name| {
+        attribute(
+            name,
+            AttributeType::String,
+            Some(DirectAttributeValue::String(String::new())),
+            AttributeDependency::NoDependency,
+        )
+    };
+    let boolean = |name| {
+        attribute(
+            name,
+            AttributeType::Bool,
+            Some(DirectAttributeValue::Bool(false)),
+            AttributeDependency::NoDependency,
+        )
+    };
+    // Like Bazel, no command attribute is mandatory: analysis fails if none applies.
+    let mut attributes = vec![
+        attribute(
+            "srcs",
+            AttributeType::LabelList,
+            Some(DirectAttributeValue::LabelList(Vec::new())),
+            AttributeDependency::Dependency,
+        ),
+        tools,
+        outs,
+    ];
+    attributes.extend(["cmd", "cmd_bash", "cmd_bat", "cmd_ps", "message"].map(string));
+    attributes.extend(["local", "heuristic_label_expansion"].map(boolean));
+    attributes
+        .extend(["executable", "output_to_bindir"].map(|name| nonconfigurable(boolean(name))));
+    attributes.push(attribute(
+        "output_licenses",
+        AttributeType::StringList,
+        Some(DirectAttributeValue::StringList(Vec::new())),
+        AttributeDependency::NoDependency,
+    ));
+    // 1 stamps, 0 doesn't, and -1 follows --stamp.
+    attributes.push(attribute(
+        "stamp",
+        AttributeType::Tristate,
+        Some(DirectAttributeValue::Int(0)),
+        AttributeDependency::NoDependency,
+    ));
+    native_rule_class("genrule", attributes)
 });
 
 static FILEGROUP: LazyLock<RuleClass> = LazyLock::new(|| {

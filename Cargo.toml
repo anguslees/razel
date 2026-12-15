@@ -38,6 +38,9 @@ prost-reflect = { version = "0.16", features = ["serde", "text-format"] }
 prost-types = "0.14"
 serde_json = "1.0"
 uuid = { version = "1.18", features = ["v4"] }
+base64 = "0.22"
+blake3 = "1"
+regex = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
