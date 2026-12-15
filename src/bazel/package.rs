@@ -16,10 +16,26 @@ use tokio::io;
 pub use bazel_remote_apis::build::bazel::remote::execution::v2::Digest;
 pub use bazel_remote_apis::build::bazel::remote::execution::v2::digest_function::Value as DigestFunction;
 
+/// An entry of a directory that a [`FileStore`] lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirEntry {
     File(String),
     Directory(String),
+    /// A symbolic link that leads to a directory, with that directory's real path: its path from
+    /// the store's root without symbolic links. Recursive traversals compare real paths to find
+    /// links that lead back to a directory that contains them, which would never end.
+    DirectoryLink {
+        name: String,
+        real_path: String,
+    },
+}
+
+impl DirEntry {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::File(name) | Self::Directory(name) | Self::DirectoryLink { name, .. } => name,
+        }
+    }
 }
 
 #[derive(Debug)]

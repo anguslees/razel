@@ -9,6 +9,7 @@
 //!
 //! See <https://bazel.build/reference/command-line-reference#startup-options>.
 
+use crate::bazel::package::DigestFunction;
 use anyhow::Context;
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
@@ -91,7 +92,12 @@ const STARTUP_OPTIONS: &[StartupOption] = &[
     boolean!("client_debug"),
     value("command_port"),
     value("connect_timeout_secs"),
-    value("digest_function"),
+    StartupOption {
+        name: "digest_function",
+        kind: Kind::Value,
+        value_name: "FUNCTION",
+        help: None,
+    },
     value("experimental_cgroup_parent"),
     boolean!("experimental_remote_repo_contents_cache"),
     boolean!("experimental_run_in_user_cgroup"),
@@ -185,6 +191,19 @@ impl StartupOptions {
             }
         }
         Ok(files)
+    }
+
+    /// The digest function that `--digest_function` asks for, if any. Razel accepts each that it
+    /// can compute, under Bazel's names, such as `SHA-256`, and REAPI's, such as `SHA256` or
+    /// `BLAKE3`. Without it, razel chooses a function: see `RemoteClient::digest_function`.
+    pub(crate) fn digest_function(&self) -> anyhow::Result<Option<DigestFunction>> {
+        self.strings("digest_function")
+            .last()
+            .map(|name| {
+                crate::rbe::digest::parse(name)
+                    .with_context(|| format!("While parsing option --digest_function={name}"))
+            })
+            .transpose()
     }
 
     fn boolean(&self, name: &str) -> Option<bool> {
@@ -513,6 +532,34 @@ mod tests {
             ])
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn digest_function_names_bazel_and_reapi_functions() {
+        let digest_function = |args: &[&str]| {
+            parse(&[args, &["version"]].concat())
+                .unwrap()
+                .startup
+                .digest_function()
+        };
+        assert_eq!(digest_function(&[]).unwrap(), None);
+        assert_eq!(
+            digest_function(&["--digest_function=SHA-256"]).unwrap(),
+            Some(DigestFunction::Sha256)
+        );
+        assert_eq!(
+            digest_function(&["--digest_function=sha256", "--digest_function", "blake3"]).unwrap(),
+            Some(DigestFunction::Blake3)
+        );
+        let error = digest_function(&["--digest_function=SHA256TREE"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "While parsing option --digest_function=SHA256TREE"
+        );
+        assert!(
+            format!("{error:#}").contains("is not a digest function that razel supports"),
+            "{error:#}"
         );
     }
 

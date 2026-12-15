@@ -61,6 +61,34 @@ crate.annotation(
     deps = ["@zstd"],
     gen_build_script = "off",
 )
+
+# AWS-LC, which NativeLink's crates use for TLS, builds with its own build
+# script. rules_rs' hermetic alternative also needs a bindgen toolchain. Razel
+# uses Graviola for TLS instead, but rules_rs resolves one set of features for
+# normal and dev dependencies, so NativeLink's enable AWS-LC (and ring) in
+# rustls for razel too: they are compiled in, though razel doesn't use them.
+crate.annotation(
+    crate = "aws-lc-sys",
+    gen_build_script = "on",
+    repositories = ["crates"],
+)
+
+# NativeLink, the RBE service that tests run against, comes from git. These of
+# its crates are neither workspace members nor direct dependencies of its root
+# crate, so name their directories in its repository.
+[
+    crate.annotation(
+        crate = crate_name,
+        repositories = ["crates"],
+        strip_prefix = strip_prefix,
+    )
+    for crate_name, strip_prefix in {
+        "nativelink-metric": "nativelink-metric",
+        "nativelink-metric-macro-derive": "nativelink-metric/nativelink-metric-macro-derive",
+        "nativelink-redis-tester": "nativelink-redis-tester",
+    }.items()
+]
+
 crate.from_cargo(
     name = "crates",
     cargo_lock = "//:Cargo.lock",
