@@ -364,6 +364,28 @@ impl CasFile {
     pub(crate) fn is_executable(&self) -> bool {
         self.is_executable
     }
+
+    /// Streams the file's contents from the CAS. Errors in opening the stream, and in reading
+    /// from it, are those of [`fetch_error`]: the CAS can lose a later part of the contents of a
+    /// blob it had, such as by evicting it, which leaves the tree incomplete, not the file absent.
+    async fn contents(&self) -> io::Result<BoxStream<'static, io::Result<Bytes>>> {
+        let contents = self
+            .client
+            .read_blob_stream(&self.digest)
+            .await
+            .map_err(|status| fetch_error(status, "file", &self.digest))?;
+        Ok(file_contents(contents, self.digest.clone()))
+    }
+}
+
+/// The contents of the file with `digest` as they stream from the CAS, with [`fetch_error`]s.
+fn file_contents(
+    contents: BoxStream<'static, Result<Bytes, Status>>,
+    digest: Digest,
+) -> BoxStream<'static, io::Result<Bytes>> {
+    contents
+        .map_err(move |status| fetch_error(status, "file", &digest))
+        .boxed()
 }
 
 /// Reads a blob as it streams from the CAS.
@@ -373,15 +395,7 @@ impl File for CasFile {
     type AsyncRead = BlobReader;
 
     fn open(&self) -> BoxFuture<'_, io::Result<Self::AsyncRead>> {
-        async move {
-            let contents = self
-                .client
-                .read_blob_stream(&self.digest)
-                .await
-                .map_err(|status| fetch_error(status, "file", &self.digest))?;
-            Ok(StreamReader::new(contents.map_err(super::io_error).boxed()))
-        }
-        .boxed()
+        async move { Ok(StreamReader::new(self.contents().await?)) }.boxed()
     }
 
     /// The file's digest under `digest_function`. The tree has it under the client's digest
@@ -400,12 +414,8 @@ impl File for CasFile {
             let size = u64::try_from(self.digest.size_bytes).unwrap_or(0);
             // Fail before fetching anything if razel can't compute the digest.
             let mut hasher = Hasher::new(digest_function, size)?;
-            let mut contents = self
-                .client
-                .read_blob_stream(&self.digest)
-                .await
-                .map_err(|status| fetch_error(status, "file", &self.digest))?;
-            while let Some(chunk) = contents.try_next().await.map_err(super::io_error)? {
+            let mut contents = self.contents().await?;
+            while let Some(chunk) = contents.try_next().await? {
                 hasher.update(&chunk);
             }
             hasher.finish().ok_or_else(|| {
@@ -789,5 +799,75 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
             assert!(error.to_string().contains(problem), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn sizes_that_cant_be_allocated_fail_as_missing_blobs() {
+        let client = testing::client();
+        let huge = Digest {
+            size_bytes: i64::MAX,
+            ..client
+                .digest_of(b"sizes_that_cant_be_allocated_fail_as_missing_blobs")
+                .await
+                .unwrap()
+        };
+        let directory = reapi::Directory {
+            files: vec![reapi::FileNode {
+                name: "huge_file".to_owned(),
+                digest: Some(huge.clone()),
+                ..Default::default()
+            }],
+            directories: vec![reapi::DirectoryNode {
+                name: "huge_directory".to_owned(),
+                digest: Some(huge),
+            }],
+            ..Default::default()
+        };
+        let message = Bytes::from(directory.encode_to_vec());
+        let root = client.digest_of(&message).await.unwrap();
+        client
+            .upload_blobs([(root.clone(), message)])
+            .await
+            .unwrap();
+        let store = CasFileStore::new(client, root);
+
+        let error = store.read_dir("huge_directory").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+        assert!(error.to_string().contains("missing from CAS"), "{error}");
+        let file = store.read_file("huge_file").await.unwrap();
+        let Err(error) = file.open().await else {
+            panic!("opened a file missing from the CAS");
+        };
+        assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+        let other = if file.client.digest_function().await.unwrap() == DigestFunction::Sha256 {
+            DigestFunction::Blake3
+        } else {
+            DigestFunction::Sha256
+        };
+        let error = file.digest(other).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+    }
+
+    #[tokio::test]
+    async fn contents_lost_while_reading_are_missing_blobs() {
+        // As when the CAS evicts a blob between the reads of two of its parts.
+        let lost = digest(DigestFunction::Blake3, b"contents_lost_while_reading");
+        let contents = futures::stream::iter([
+            Ok(Bytes::from_static(b"contents_")),
+            Err(Status::not_found("evicted")),
+        ])
+        .boxed();
+        let mut reader = StreamReader::new(file_contents(contents, lost.clone()));
+        let mut read = Vec::new();
+        let error = reader.read_to_end(&mut read).await.unwrap_err();
+        assert_eq!(read, b"contents_");
+        assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+        assert!(error.to_string().contains("missing from CAS"), "{error}");
+
+        // Other errors keep their kinds.
+        let contents = futures::stream::iter([Err(Status::permission_denied("denied"))]).boxed();
+        let mut contents = file_contents(contents, lost);
+        let error = contents.try_next().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
     }
 }

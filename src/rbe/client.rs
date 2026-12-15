@@ -25,10 +25,17 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Status};
 
-/// The limit on the total size of a batch request or response, when the server sets none: gRPC's
-/// default maximum message size. Razel also keeps to it when the server allows more, since that's
-/// as large a message as razel's client accepts.
-const DEFAULT_MAX_BATCH_TOTAL_SIZE: usize = 4 * 1024 * 1024;
+/// The largest message that razel sends or receives: the default limit of gRPC's servers and of
+/// tonic's clients on the messages they receive.
+const MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The limit on the total size of a batch request or response, when the server sets none. Razel
+/// also keeps to it when the server allows more, since that's as large a message as it accepts.
+const DEFAULT_MAX_BATCH_TOTAL_SIZE: usize = MAX_MESSAGE_SIZE;
+
+/// How many `FindMissingBlobs` requests [`RemoteClient::find_missing_blobs`] makes at once, when it
+/// has more digests than fit in one.
+const MAX_CONCURRENT_LOOKUPS: usize = CONNECTIONS;
 
 /// What each blob adds to the size of a batch request or response besides its contents: its digest,
 /// its status, and their framing. This overestimates, to keep batches within the limit.
@@ -227,29 +234,48 @@ impl RemoteClient {
         })
     }
 
-    /// Which of `digests` the CAS doesn't have.
+    /// Which of `digests` the CAS doesn't have, in the order given.
+    ///
+    /// The digests are split between as many requests as it takes to keep each within
+    /// [`MAX_MESSAGE_SIZE`]. The response to a request lists at most the digests of the request,
+    /// encoded the same way, so it fits too, even if all of them are missing.
     pub(crate) async fn find_missing_blobs(
         &self,
         digests: impl IntoIterator<Item = Digest>,
     ) -> Result<Vec<Digest>, Status> {
-        let request = reapi::FindMissingBlobsRequest {
+        let empty_request = reapi::FindMissingBlobsRequest {
             instance_name: self.instance_name.to_string(),
-            blob_digests: digests.into_iter().collect(),
+            blob_digests: Vec::new(),
             digest_function: self.digest_function().await?.into(),
         };
-        let response = self.cas().find_missing_blobs(self.request(request)).await?;
-        Ok(response.into_inner().missing_blob_digests)
+        let requests = lookups(digests, empty_request.encoded_len(), MAX_MESSAGE_SIZE)
+            .into_iter()
+            .map(|blob_digests| reapi::FindMissingBlobsRequest {
+                blob_digests,
+                ..empty_request.clone()
+            });
+        let responses = stream::iter(requests)
+            .map(|request| async move {
+                let response = self.cas().find_missing_blobs(self.request(request)).await?;
+                Ok::<_, Status>(response.into_inner().missing_blob_digests)
+            })
+            .buffered(MAX_CONCURRENT_LOOKUPS)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(responses.concat())
     }
 
     /// Reads a blob from the CAS, checking that its contents match its digest.
     pub(crate) async fn read_blob(&self, digest: &Digest) -> Result<Bytes, Status> {
-        let capacity = usize::try_from(digest.size_bytes).unwrap_or(0);
-        let mut contents = BytesMut::with_capacity(capacity);
         let mut chunks = self.read_blob_stream(digest).await?;
+        // The size comes from remote metadata, such as a directory's node, which may be wrong, so
+        // only allocate for it once the CAS has sent some of the blob, and then fallibly.
+        let mut contents = buffer_for(digest)?;
         while let Some(chunk) = chunks.try_next().await? {
+            // The stream ends with an error rather than send more than the digest's size.
             contents.extend_from_slice(&chunk);
         }
-        Ok(contents.freeze())
+        Ok(Bytes::from(contents))
     }
 
     /// Streams a blob from the CAS with ByteStream.
@@ -657,6 +683,49 @@ impl RemoteClient {
             format!("{}/", self.instance_name)
         }
     }
+}
+
+/// An empty buffer that can take the contents of the blob with `digest` without growing, or
+/// `RESOURCE_EXHAUSTED` if razel can't allocate one.
+fn buffer_for(digest: &Digest) -> Result<Vec<u8>, Status> {
+    let too_large = || {
+        Status::resource_exhausted(format!(
+            "blob {} is too large to read into memory",
+            digest::display(digest)
+        ))
+    };
+    let size = usize::try_from(digest.size_bytes).map_err(|_| too_large())?;
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(size).map_err(|_| too_large())?;
+    Ok(buffer)
+}
+
+/// Splits `digests` into the lists of digests of requests that each encode to at most `limit`
+/// bytes, given that a request without digests encodes to `overhead` bytes. A digest that doesn't
+/// fit in a request alone gets a request of its own, which the server may reject.
+fn lookups(
+    digests: impl IntoIterator<Item = Digest>,
+    overhead: usize,
+    limit: usize,
+) -> Vec<Vec<Digest>> {
+    // `blob_digests` and `missing_blob_digests` are both field 2 of their messages.
+    const FIELD: u32 = 2;
+    let mut lookups = Vec::new();
+    let mut lookup = Vec::new();
+    let mut size = overhead;
+    for digest in digests {
+        let digest_size = prost::encoding::message::encoded_len(FIELD, &digest);
+        if !lookup.is_empty() && size + digest_size > limit {
+            lookups.push(std::mem::take(&mut lookup));
+            size = overhead;
+        }
+        size += digest_size;
+        lookup.push(digest);
+    }
+    if !lookup.is_empty() {
+        lookups.push(lookup);
+    }
+    lookups
 }
 
 /// Appends `blobs/{digest_function/}{hash}/{size}` to a resource name.
@@ -1236,6 +1305,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lookups_stay_within_the_message_size_limit() {
+        let digests = (0..100u64)
+            .map(|index| Digest {
+                hash: format!("{index:064x}"),
+                size_bytes: (index * 1000) as i64,
+            })
+            .collect::<Vec<_>>();
+        let request = |blob_digests: Vec<Digest>| reapi::FindMissingBlobsRequest {
+            instance_name: "instance".to_owned(),
+            blob_digests,
+            digest_function: DigestFunction::Sha256.into(),
+        };
+        let overhead = request(Vec::new()).encoded_len();
+        for limit in [overhead + 1, 500, 1000, 4096, usize::MAX] {
+            let lookups = lookups(digests.clone(), overhead, limit);
+            // In order, each digest once.
+            assert_eq!(lookups.concat(), digests, "{limit}");
+            for lookup in &lookups {
+                let encoded = request(lookup.clone()).encoded_len();
+                assert!(encoded <= limit || lookup.len() == 1, "{limit}: {encoded}");
+                // A response listing every digest as missing is no larger.
+                let response = reapi::FindMissingBlobsResponse {
+                    missing_blob_digests: lookup.clone(),
+                };
+                assert!(response.encoded_len() <= encoded);
+            }
+            if limit == usize::MAX {
+                assert_eq!(lookups.len(), 1);
+            }
+        }
+        assert!(lookups([], overhead, MAX_MESSAGE_SIZE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn finds_missing_blobs_among_many_digests() {
+        // Too many for one request or response of the largest size razel sends or receives.
+        const COUNT: usize = 60_000;
+        for (client, function) in testing::clients() {
+            let digests = (0..COUNT)
+                .map(|index| {
+                    digest(
+                        function,
+                        format!("finds_missing_blobs_among_many_digests {index}").as_bytes(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let request = reapi::FindMissingBlobsRequest {
+                blob_digests: digests.clone(),
+                ..Default::default()
+            };
+            assert!(request.encoded_len() > MAX_MESSAGE_SIZE);
+
+            // Some of them are in the CAS.
+            let present = [7, COUNT / 2, COUNT - 1];
+            client
+                .upload_blobs(present.map(|index| {
+                    let data = format!("finds_missing_blobs_among_many_digests {index}");
+                    (digests[index].clone(), Bytes::from(data))
+                }))
+                .await
+                .unwrap();
+            let missing = client.find_missing_blobs(digests.clone()).await.unwrap();
+            let expected = digests
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !present.contains(index))
+                .map(|(_, digest)| digest.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(missing, expected, "{function:?}");
+        }
+    }
+
     #[tokio::test]
     async fn upload_blobs_batches_many_small_blobs() {
         for (client, function) in testing::clients() {
@@ -1270,6 +1412,7 @@ mod tests {
         client.digest_function.set(DigestFunction::Blake3).unwrap();
         let empty = digest(DigestFunction::Blake3, b"");
         assert!(client.read_blob(&empty).await.unwrap().is_empty());
+        assert!(client.find_missing_blobs([]).await.unwrap().is_empty());
         client.upload_blobs([(empty, Bytes::new())]).await.unwrap();
     }
 
@@ -1305,6 +1448,16 @@ mod tests {
                 panic!("streamed a large blob missing from the CAS");
             };
             assert_eq!(error.code(), Code::NotFound);
+            // Reading a blob doesn't allocate for its size before the CAS has it, so a size that
+            // razel can't allocate fails as a missing blob.
+            let missing_huge = Digest {
+                size_bytes: i64::MAX,
+                ..missing.clone()
+            };
+            assert_eq!(
+                client.read_blob(&missing_huge).await.unwrap_err().code(),
+                Code::NotFound
+            );
 
             let wrong_empty = Digest {
                 hash: digest.hash.clone(),
@@ -1330,6 +1483,21 @@ mod tests {
                     .code(),
                 Code::InvalidArgument
             );
+        }
+    }
+
+    #[test]
+    fn buffers_for_blobs_are_allocated_fallibly() {
+        let digest = |size_bytes| Digest {
+            hash: "abc".to_owned(),
+            size_bytes,
+        };
+        assert!(buffer_for(&digest(0)).unwrap().is_empty());
+        assert!(buffer_for(&digest(1000)).unwrap().capacity() >= 1000);
+        for size in [i64::MAX, -1] {
+            let error = buffer_for(&digest(size)).unwrap_err();
+            assert_eq!(error.code(), Code::ResourceExhausted, "{size}");
+            assert!(error.message().contains("too large"), "{error}");
         }
     }
 
@@ -1615,9 +1783,12 @@ mod throughput {
         // Make every connection, and learn the capabilities, before timing anything, as a build
         // would have by the time it moves much data.
         client.digest_function().await.unwrap();
-        futures::future::try_join_all((0..CONNECTIONS).map(|_| client.find_missing_blobs([])))
-            .await
-            .unwrap();
+        let empty = client.digest_of(b"").await.unwrap();
+        futures::future::try_join_all(
+            (0..CONNECTIONS).map(|_| client.find_missing_blobs([empty.clone()])),
+        )
+        .await
+        .unwrap();
         client
     }
 
