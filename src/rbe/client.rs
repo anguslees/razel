@@ -11,6 +11,7 @@ use bazel_remote_apis::google::longrunning::{Operation, operation};
 use bazel_remote_apis::google::rpc;
 use bytes::{Bytes, BytesMut};
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use prost::Message;
 use reapi::action_cache_client::ActionCacheClient;
@@ -20,7 +21,7 @@ use reapi::execution_client::ExecutionClient;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Code, Status};
@@ -89,16 +90,25 @@ const WRITE_CHUNK_SIZE: usize = 1024 * 1024;
 /// trip. Servers may also limit the batches they accept to as little as 64 KiB (NativeLink does),
 /// leaving ByteStream writes, one per blob, for anything larger. So this is high, as Bazel's
 /// defaults are (100 requests on each of up to 100 connections), though within the 100 or more
-/// requests that servers usually allow at once on each connection. The blobs are in memory
-/// already, so this takes no more memory.
+/// requests that servers usually allow at once on each connection. [`MAX_UPLOAD_BYTES_IN_FLIGHT`]
+/// limits the memory that they take.
 const MAX_CONCURRENT_UPLOADS: usize = 64 * CONNECTIONS;
+
+/// How much of the data of a client's uploads may be in flight at once: enough for 10 Gbit/s over
+/// 200 ms.
+///
+/// The generated request messages own their data, so an upload copies what it sends into them,
+/// and gRPC copies each message again as it encodes it, keeping the encoded copy until HTTP/2 sends
+/// it. A batch therefore holds a copy of all its blobs until the server accepts them, and a
+/// ByteStream write holds copies of up to two of its messages. Without a limit, 1024 uploads of
+/// 4 MiB batches would hold 4 GiB of copies, besides the blobs themselves.
+const MAX_UPLOAD_BYTES_IN_FLIGHT: usize = 256 * 1024 * 1024;
 
 /// The gRPC metadata key under which REAPI clients describe themselves and their requests.
 const REQUEST_METADATA_KEY: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
 
-/// The `type_url` of an `ExecuteResponse` packed in an `Operation`.
-const EXECUTE_RESPONSE_TYPE_URL: &str =
-    "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse";
+/// The type of an `ExecuteResponse` packed in an `Operation`.
+const EXECUTE_RESPONSE_TYPE_NAME: &str = "build.bazel.remote.execution.v2.ExecuteResponse";
 
 /// A connection to one instance of a Remote Execution API service.
 ///
@@ -119,6 +129,36 @@ pub(crate) struct RemoteClient {
     capabilities: Arc<OnceCell<reapi::ServerCapabilities>>,
     digest_function: Arc<OnceCell<DigestFunction>>,
     request_metadata: MetadataValue<tonic::metadata::Binary>,
+    /// Limits the data of the uploads in flight, over all the client's clones.
+    upload_budget: Arc<Budget>,
+}
+
+/// A number of bytes, which tasks take shares of and give back.
+#[derive(Debug)]
+struct Budget {
+    available: Semaphore,
+    total: u32,
+}
+
+impl Budget {
+    fn new(total: usize) -> Self {
+        let total = u32::try_from(total).expect("budgets are less than 4 GiB");
+        Self {
+            available: Semaphore::new(total as usize),
+            total,
+        }
+    }
+
+    /// Waits for `bytes` of the budget, which are given back when the permit is dropped. A share
+    /// larger than the whole budget takes the whole budget, so it waits for the others to finish
+    /// rather than forever.
+    async fn take(&self, bytes: usize) -> SemaphorePermit<'_> {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX).min(self.total);
+        self.available
+            .acquire_many(bytes)
+            .await
+            .expect("budgets are never closed")
+    }
 }
 
 impl RemoteClient {
@@ -144,6 +184,7 @@ impl RemoteClient {
             capabilities: Arc::default(),
             digest_function: Arc::default(),
             request_metadata: MetadataValue::from_bytes(&request_metadata.encode_to_vec()),
+            upload_budget: Arc::new(Budget::new(MAX_UPLOAD_BYTES_IN_FLIGHT)),
         }
     }
 
@@ -154,6 +195,15 @@ impl RemoteClient {
         Self {
             requested_digest_function: Some(function),
             digest_function: Arc::default(),
+            ..self
+        }
+    }
+
+    /// This client, but with its own budget of `bytes` for the data of uploads in flight.
+    #[cfg(test)]
+    fn with_upload_budget(self, bytes: usize) -> Self {
+        Self {
+            upload_budget: Arc::new(Budget::new(bytes)),
             ..self
         }
     }
@@ -248,17 +298,24 @@ impl RemoteClient {
             blob_digests: Vec::new(),
             digest_function: self.digest_function().await?.into(),
         };
-        let requests = lookups(digests, empty_request.encoded_len(), MAX_MESSAGE_SIZE)
-            .into_iter()
-            .map(|blob_digests| reapi::FindMissingBlobsRequest {
+        // As in `upload_blobs`, the lookups own clones of the client, and are made before waiting.
+        let mut requests: Vec<BoxFuture<'static, Result<Vec<Digest>, Status>>> = Vec::new();
+        for blob_digests in lookups(digests, empty_request.encoded_len(), MAX_MESSAGE_SIZE) {
+            let request = reapi::FindMissingBlobsRequest {
                 blob_digests,
                 ..empty_request.clone()
-            });
+            };
+            let client = self.clone();
+            requests.push(
+                async move {
+                    let request = client.request(request);
+                    let response = client.cas().find_missing_blobs(request).await?;
+                    Ok(response.into_inner().missing_blob_digests)
+                }
+                .boxed(),
+            );
+        }
         let responses = stream::iter(requests)
-            .map(|request| async move {
-                let response = self.cas().find_missing_blobs(self.request(request)).await?;
-                Ok::<_, Status>(response.into_inner().missing_blob_digests)
-            })
             .buffered(MAX_CONCURRENT_LOOKUPS)
             .try_collect::<Vec<_>>()
             .await?;
@@ -418,6 +475,10 @@ impl RemoteClient {
         &self,
         blobs: impl IntoIterator<Item = (Digest, Bytes)>,
     ) -> Result<(), Status> {
+        let blobs = blobs.into_iter().collect::<Vec<_>>();
+        // The request holds a copy of every blob until the server responds.
+        let size = blobs.iter().map(|(_, data)| data.len()).sum();
+        let _budget = self.upload_budget.take(size).await;
         let request = reapi::BatchUpdateBlobsRequest {
             instance_name: self.instance_name.to_string(),
             requests: blobs
@@ -462,6 +523,12 @@ impl RemoteClient {
             )));
         }
         let resource_name = self.upload_resource_name(self.digest_function().await?, digest);
+        // The write holds copies of up to two of its messages at once: one that it encodes, and
+        // one that waits for HTTP/2 to send it.
+        let _budget = self
+            .upload_budget
+            .take(data.len().min(2 * WRITE_CHUNK_SIZE))
+            .await;
         let chunks = data.len().div_ceil(WRITE_CHUNK_SIZE).max(1);
         let requests = stream::iter((0..chunks).map(move |index| {
             let start = index * WRITE_CHUNK_SIZE;
@@ -513,23 +580,26 @@ impl RemoteClient {
             requests: Vec::new(),
             digest_function: self.digest_function().await?.into(),
         };
+        let limit = self.max_batch_total_size().await?;
         let missing = missing.into_iter().filter_map(|digest| {
             let data = blobs.get(&digest)?.clone();
             Some((digest, data))
         });
-        let (batches, streamed) = batches(
-            missing,
-            empty_request.encoded_len(),
-            self.max_batch_total_size().await?,
-        );
+        let (batches, streamed) = batches(missing, empty_request.encoded_len(), limit);
 
-        let batches = batches
-            .into_iter()
-            .map(|batch| self.batch_update_blobs(batch).boxed());
-        let streamed = streamed
-            .into_iter()
-            .map(|(digest, data)| async move { self.write_blob(&digest, data).await }.boxed());
-        stream::iter(batches.chain(streamed))
+        // Each upload owns a clone of the client, and they're made before waiting for any, so
+        // that the future of `upload_blobs` holds no closure that borrows across an `.await`. The
+        // compiler can't prove such a future `Send` for all lifetimes, as `tokio::spawn` needs.
+        let mut uploads: Vec<BoxFuture<'static, Result<(), Status>>> = Vec::new();
+        for batch in batches {
+            let client = self.clone();
+            uploads.push(async move { client.batch_update_blobs(batch).await }.boxed());
+        }
+        for (digest, data) in streamed {
+            let client = self.clone();
+            uploads.push(async move { client.write_blob(&digest, data).await }.boxed());
+        }
+        stream::iter(uploads)
             .buffer_unordered(MAX_CONCURRENT_UPLOADS)
             .try_collect()
             .await
@@ -902,7 +972,7 @@ fn install_tls_cryptography() -> anyhow::Result<()> {
 fn execute_response(operation: Operation) -> Result<reapi::ExecuteResponse, Status> {
     let response = match operation.result {
         Some(operation::Result::Response(response))
-            if response.type_url == EXECUTE_RESPONSE_TYPE_URL =>
+            if type_name(&response.type_url) == EXECUTE_RESPONSE_TYPE_NAME =>
         {
             reapi::ExecuteResponse::decode(response.value.as_slice()).map_err(|error| {
                 Status::internal(format!("invalid ExecuteResponse from server: {error}"))
@@ -925,6 +995,12 @@ fn execute_response(operation: Operation) -> Result<reapi::ExecuteResponse, Stat
         Some(status) if status.code != Code::Ok as i32 => Err(rpc_status(status)),
         _ => Ok(response),
     }
+}
+
+/// The fully qualified name of the message type that the `type_url` of a protobuf `Any` names:
+/// the last segment of its path. Its prefix is usually `type.googleapis.com/`, but needn't be.
+fn type_name(type_url: &str) -> &str {
+    type_url.rsplit('/').next().unwrap_or(type_url)
 }
 
 /// The `Status` that a `google.rpc.Status` message describes, keeping its details.
@@ -1366,6 +1442,146 @@ mod tests {
             }
         }
         assert!(lookups([], overhead, MAX_MESSAGE_SIZE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn requests_can_be_spawned() {
+        // `tokio::spawn` needs futures that are `Send` for all lifetimes, which the compiler
+        // can't prove of some that hold borrowing closures across `.await`s.
+        fn spawnable<F: std::future::Future + Send + 'static>(_: F) {}
+        let client = RemoteClient::connect_lazy("grpc://127.0.0.1:1", "").unwrap();
+        let digest = sha256(b"");
+        let action = (client.clone(), digest.clone());
+        spawnable(async move { action.0.execute(&action.1, false).await });
+        let action = (client.clone(), digest.clone());
+        spawnable(async move { action.0.get_action_result(&action.1).await });
+        let blob = (client.clone(), digest.clone());
+        spawnable(async move { blob.0.read_blob(&blob.1).await });
+        let blob = (client.clone(), digest.clone());
+        spawnable(async move { blob.0.read_blob_stream(&blob.1).await });
+        let blob = (client.clone(), digest.clone());
+        spawnable(async move { blob.0.write_blob(&blob.1, Bytes::new()).await });
+        let lookup = client.clone();
+        spawnable(async move { lookup.find_missing_blobs([digest]).await });
+        spawnable(async move { client.upload_blobs([]).await });
+    }
+
+    #[test]
+    fn budgets_limit_what_is_taken_at_once() {
+        let budget = Budget::new(100);
+        let first = budget.take(60).now_or_never().unwrap();
+        // A share larger than what's left waits for it.
+        assert!(budget.take(50).now_or_never().is_none());
+        let second = budget.take(40).now_or_never().unwrap();
+        drop(first);
+        // A share larger than the whole budget takes all of it, once it's free.
+        assert!(budget.take(1000).now_or_never().is_none());
+        drop(second);
+        let all = budget.take(1000).now_or_never().unwrap();
+        assert_eq!(budget.available.available_permits(), 0);
+        drop(all);
+        assert_eq!(budget.available.available_permits(), 100);
+    }
+
+    #[tokio::test]
+    async fn uploads_wait_for_their_share_of_the_budget() {
+        const BUDGET: usize = 64 * 1024;
+        for (client, function) in testing::clients() {
+            let client = client.with_upload_budget(BUDGET);
+            // Small blobs for batches, and blobs larger than the budget for ByteStream.
+            let blobs = (0..100)
+                .map(|index| format!("uploads_wait_for_their_share {index} {}", "x".repeat(1000)))
+                .chain((0..3).map(|index| {
+                    format!(
+                        "uploads_wait_for_their_share {index} {}",
+                        "y".repeat(BUDGET * 3)
+                    )
+                }))
+                .map(|data| (digest(function, data.as_bytes()), Bytes::from(data)))
+                .collect::<Vec<_>>();
+            let digests = blobs
+                .iter()
+                .map(|(digest, _)| digest.clone())
+                .collect::<Vec<_>>();
+
+            // While the whole budget is taken, uploads wait.
+            let taken = client.upload_budget.take(BUDGET).await;
+            let upload = tokio::spawn({
+                let client = client.clone();
+                let blobs = blobs.clone();
+                async move { client.upload_blobs(blobs).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!upload.is_finished(), "{function:?}");
+            assert_eq!(
+                client.find_missing_blobs(digests.clone()).await.unwrap(),
+                digests
+            );
+
+            drop(taken);
+            upload.await.unwrap().unwrap();
+            assert!(client.find_missing_blobs(digests).await.unwrap().is_empty());
+            // Uploads give their shares back.
+            assert_eq!(client.upload_budget.available.available_permits(), BUDGET);
+        }
+    }
+
+    #[test]
+    fn execute_responses_are_found_by_type_name() {
+        use bazel_remote_apis::google::protobuf::Any;
+
+        let finished = |type_url: &str, response: &reapi::ExecuteResponse| Operation {
+            name: "operation".to_owned(),
+            done: true,
+            result: Some(operation::Result::Response(Any {
+                type_url: type_url.to_owned(),
+                value: response.encode_to_vec(),
+            })),
+            ..Default::default()
+        };
+        let response = reapi::ExecuteResponse {
+            result: Some(reapi::ActionResult {
+                exit_code: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Whatever the prefix of the type's URL.
+        for type_url in [
+            "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse",
+            "example.com/types/build.bazel.remote.execution.v2.ExecuteResponse",
+            "/build.bazel.remote.execution.v2.ExecuteResponse",
+        ] {
+            assert_eq!(
+                execute_response(finished(type_url, &response)).unwrap(),
+                response,
+                "{type_url}"
+            );
+        }
+        for type_url in [
+            "type.googleapis.com/google.rpc.Status",
+            "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponses",
+            "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse/",
+            "build.bazel.remote.execution.v2.ExecuteResponse/other",
+        ] {
+            let error = execute_response(finished(type_url, &response)).unwrap_err();
+            assert_eq!(error.code(), Code::Internal, "{type_url}");
+            assert!(error.message().contains("unexpected type"), "{error}");
+        }
+
+        // A response's status is the execution's.
+        let failed = reapi::ExecuteResponse {
+            status: Some(rpc::Status {
+                code: Code::FailedPrecondition as i32,
+                message: "missing inputs".to_owned(),
+                ..Default::default()
+            }),
+            ..response
+        };
+        let type_url = "example.com/build.bazel.remote.execution.v2.ExecuteResponse";
+        let error = execute_response(finished(type_url, &failed)).unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(error.message(), "missing inputs");
     }
 
     #[test]

@@ -338,17 +338,18 @@ impl<'a> Repository<'a> {
             })]);
             while let Some(Reverse(directory)) = pending.pop() {
                 let current_dir = directory.path;
+                // Discovery ignores the main repository's `external`, so it can't fail there.
+                if self.canonical_name == MAIN_REPO
+                    && (current_dir == "external" || current_dir.starts_with("external/"))
+                {
+                    continue;
+                }
                 if directory.infinite {
                     yield Err(InfiniteSymlinkExpansion {
                         path: current_dir,
                         real_path: directory.real_paths.path.clone(),
                     }
                     .into());
-                    continue;
-                }
-                if self.canonical_name == MAIN_REPO
-                    && (current_dir == "external" || current_dir.starts_with("external/"))
-                {
                     continue;
                 }
                 let entries = match self.read_dir(&current_dir).await {
@@ -912,6 +913,14 @@ pub mod test {
 
     /// A main repository of `inputs` in the test service's CAS.
     async fn cas_repository(inputs: &[crate::rbe::testing::Input<'_>]) -> Repository<'static> {
+        cas_repository_named(MAIN_REPO, inputs).await
+    }
+
+    /// A repository named `canonical_name` of `inputs` in the test service's CAS.
+    async fn cas_repository_named(
+        canonical_name: CanonicalRepo<'static>,
+        inputs: &[crate::rbe::testing::Input<'_>],
+    ) -> Repository<'static> {
         use crate::rbe::file_store::CasFileStore;
         use crate::rbe::testing;
 
@@ -922,7 +931,7 @@ pub mod test {
         )));
         Repository {
             repo_name: ApparentRepo::new("root"),
-            canonical_name: MAIN_REPO,
+            canonical_name,
             repo_mapping: RepositoryMapping {
                 repo_mapping: HashMap::new(),
             },
@@ -1005,6 +1014,36 @@ pub mod test {
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn recursive_discovery_ignores_external_before_finding_cycles() {
+        use crate::rbe::testing::Input;
+
+        let inputs = [
+            Input::File("BUILD.bazel", b"recursive_discovery_ignores_external"),
+            Input::File("pkg/BUILD.bazel", b""),
+            Input::Symlink("external", "."),
+            // Only the main repository's top-level `external` is ignored.
+            Input::Symlink("pkg/external", ".."),
+        ];
+        let cycle_below_pkg = "error: Infinite symlink expansion, for pkg/external, skipping: it \
+                               leads to the repository's root, a directory that contains it";
+        let repository = cas_repository(&inputs).await;
+        assert_eq!(discover(&repository, "").await, ["pkg", cycle_below_pkg]);
+        assert!(discover(&repository, "external").await.is_empty());
+
+        // Other repositories' `external` is an ordinary directory.
+        let repository = cas_repository_named(CanonicalRepo::new("other+"), &inputs).await;
+        assert_eq!(
+            discover(&repository, "").await,
+            [
+                "error: Infinite symlink expansion, for external, skipping: it leads to the \
+                 repository's root, a directory that contains it",
+                "pkg",
+                cycle_below_pkg,
+            ]
+        );
     }
 
     #[tokio::test]
