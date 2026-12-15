@@ -12,13 +12,13 @@ use bazel_remote_apis::google::rpc;
 use bytes::{Bytes, BytesMut};
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
+use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
 use prost::Message;
 use reapi::action_cache_client::ActionCacheClient;
 use reapi::capabilities_client::CapabilitiesClient;
 use reapi::content_addressable_storage_client::ContentAddressableStorageClient;
 use reapi::execution_client::ExecutionClient;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
@@ -288,7 +288,9 @@ impl RemoteClient {
     ///
     /// The digests are split between as many requests as it takes to keep each within
     /// [`MAX_MESSAGE_SIZE`]. The response to a request lists at most the digests of the request,
-    /// encoded the same way, so it fits too, even if all of them are missing.
+    /// encoded the same way, so it fits too, even if all of them are missing. Responses needn't
+    /// list digests in the order of their requests, so each request's digests are filtered by
+    /// its response.
     pub(crate) async fn find_missing_blobs(
         &self,
         digests: impl IntoIterator<Item = Digest>,
@@ -302,7 +304,7 @@ impl RemoteClient {
         let mut requests: Vec<BoxFuture<'static, Result<Vec<Digest>, Status>>> = Vec::new();
         for blob_digests in lookups(digests, empty_request.encoded_len(), MAX_MESSAGE_SIZE) {
             let request = reapi::FindMissingBlobsRequest {
-                blob_digests,
+                blob_digests: blob_digests.clone(),
                 ..empty_request.clone()
             };
             let client = self.clone();
@@ -310,7 +312,8 @@ impl RemoteClient {
                 async move {
                     let request = client.request(request);
                     let response = client.cas().find_missing_blobs(request).await?;
-                    Ok(response.into_inner().missing_blob_digests)
+                    let missing = response.into_inner().missing_blob_digests;
+                    Ok(in_order(blob_digests, missing))
                 }
                 .boxed(),
             );
@@ -424,20 +427,8 @@ impl RemoteClient {
         offset: u64,
         limit: u64,
     ) -> Result<Bytes, Status> {
-        let mut responses = self.read_responses(resource_name, offset, limit).await?;
-        let mut part = BytesMut::with_capacity(limit as usize);
-        while let Some(response) = responses.message().await? {
-            if (part.len() + response.data.len()) as u64 > limit {
-                break;
-            }
-            part.extend_from_slice(&response.data);
-        }
-        if part.len() as u64 != limit {
-            return Err(Status::data_loss(format!(
-                "server sent the wrong amount of the {limit} bytes from offset {offset} of a blob"
-            )));
-        }
-        Ok(part.freeze())
+        let responses = self.read_responses(resource_name, offset, limit).await?;
+        collect_part(responses.map_ok(|response| response.data), offset, limit).await
     }
 
     /// Reads blobs from the CAS in one request, which must fit in a batch. Unlike the other reads,
@@ -742,6 +733,43 @@ impl RemoteClient {
             format!("{}/", self.instance_name)
         }
     }
+}
+
+/// Those of `requested` that are in `missing`, in the order of `requested`. Digests in `missing`
+/// that weren't requested are left out.
+fn in_order(requested: Vec<Digest>, missing: Vec<Digest>) -> Vec<Digest> {
+    let missing = missing.into_iter().collect::<HashSet<_>>();
+    requested
+        .into_iter()
+        .filter(|digest| missing.contains(digest))
+        .collect()
+}
+
+/// The `limit` bytes from `offset` of a blob, from the contents of the responses to a ranged
+/// ByteStream read of them, which must be exactly that many bytes, and end without an error.
+async fn collect_part(
+    contents: impl Stream<Item = Result<Vec<u8>, Status>>,
+    offset: u64,
+    limit: u64,
+) -> Result<Bytes, Status> {
+    let mut contents = std::pin::pin!(contents);
+    // A part is at most `READ_PART_SIZE`, so this allocation is small.
+    let mut part = BytesMut::with_capacity(limit as usize);
+    while let Some(data) = contents.try_next().await? {
+        if (part.len() + data.len()) as u64 > limit {
+            return Err(Status::data_loss(format!(
+                "server sent more than the {limit} bytes from offset {offset} of a blob"
+            )));
+        }
+        part.extend_from_slice(&data);
+    }
+    if part.len() as u64 != limit {
+        return Err(Status::data_loss(format!(
+            "server sent {} of the {limit} bytes from offset {offset} of a blob",
+            part.len()
+        )));
+    }
+    Ok(part.freeze())
 }
 
 /// An empty buffer that can take the contents of the blob with `digest` without growing, or
@@ -1657,6 +1685,56 @@ mod tests {
             all.extend(streamed);
             assert_eq!(all.len(), blobs.len());
         }
+    }
+
+    #[test]
+    fn missing_digests_keep_the_order_of_the_request() {
+        let [a, b, c, d] = [&b"a"[..], b"b", b"c", b"d"].map(sha256);
+        let requested = vec![a.clone(), b.clone(), c.clone(), a.clone()];
+        // Whatever the order of the response, and though it lists a digest once, or one that
+        // wasn't requested.
+        assert_eq!(
+            in_order(requested.clone(), vec![c.clone(), d, a.clone()]),
+            [a.clone(), c.clone(), a.clone()]
+        );
+        assert_eq!(
+            in_order(requested.clone(), vec![b.clone(), a.clone()]),
+            [a.clone(), b, a]
+        );
+        assert!(in_order(requested, Vec::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn parts_must_be_exactly_the_bytes_asked_for() {
+        let collect = |chunks: Vec<Result<&'static [u8], Status>>| {
+            let chunks = chunks.into_iter().map(|chunk| chunk.map(<[u8]>::to_vec));
+            collect_part(stream::iter(chunks), 100, 6)
+        };
+        assert_eq!(collect(vec![Ok(b"abcdef")]).await.unwrap(), "abcdef");
+        assert_eq!(
+            collect(vec![Ok(b"ab"), Ok(b""), Ok(b"cdef"), Ok(b"")])
+                .await
+                .unwrap(),
+            "abcdef"
+        );
+        for chunks in [
+            // More, once all the bytes have arrived, or in the last response.
+            vec![Ok(&b"abcdef"[..]), Ok(b"g")],
+            vec![Ok(b"abc"), Ok(b"defg")],
+            vec![Ok(b"abcdefg")],
+            // Fewer.
+            vec![Ok(b"abc")],
+            vec![],
+        ] {
+            let error = collect(chunks).await.unwrap_err();
+            assert_eq!(error.code(), Code::DataLoss, "{error}");
+            assert!(error.message().contains("from offset 100"), "{error}");
+        }
+        // An error after all the bytes is the read's.
+        let error = collect(vec![Ok(b"abcdef"), Err(Status::aborted("stopped"))])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Aborted);
     }
 
     #[tokio::test]
