@@ -4806,7 +4806,7 @@ dependencies = [
  "assert_fs",
  "async-recursion",
  "async-stream",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bazel-remote-apis",
  "blake3",
  "bytes",
