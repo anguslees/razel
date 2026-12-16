@@ -1,0 +1,17 @@
+# @bazel_tools is visible without a bazel_dep(). path.bzl loads nothing, so it
+# evaluates without other repositories.
+load("@bazel_tools//tools/build_defs/pkg:path.bzl", "compute_data_path")
+
+filegroup(
+    # Evaluated by @bazel_tools: "from_bazel_tools".
+    name = compute_data_path(None, "/from_bazel_tools"),
+)
+
+filegroup(
+    name = "selected",
+    srcs = select({
+        # A config_setting of --define=distribution=debian.
+        "@bazel_tools//src/conditions:debian_build": ["debian.txt"],
+        "//conditions:default": ["default.txt"],
+    }),
+)

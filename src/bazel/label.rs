@@ -257,6 +257,14 @@ pub type ApparentLabel<'a> = Label<'a, ApparentRepo<'a>>;
 /// ```
 pub const MAIN_REPO: CanonicalRepo<'static> = CanonicalRepo(Cow::Borrowed(""));
 
+/// The well-known repo of tools that Bazel embeds, which every module sees as `@bazel_tools`.
+/// ```
+/// use crate::bazel::label::BAZEL_TOOLS_REPO;
+///
+/// assert_eq!(BAZEL_TOOLS_REPO.to_string(), "@@bazel_tools");
+/// ```
+pub const BAZEL_TOOLS_REPO: CanonicalRepo<'static> = CanonicalRepo(Cow::Borrowed("bazel_tools"));
+
 /// A label representing the well-known 'main' repo root.  This is the workspace root.
 /// ```
 /// use crate::bazel::label::MAIN_REPO_ROOT;

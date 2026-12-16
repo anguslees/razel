@@ -15,8 +15,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 
-const DIALECT_BUILD: Dialect = Dialect {
+/// Bazel's dialect of Starlark, which also has keyword-only parameters, as in
+/// `def f(*, name)`.
+pub(crate) const DIALECT_BUILD: Dialect = Dialect {
     enable_load: true,
+    enable_keyword_only_arguments: true,
     ..Dialect::Standard
 };
 
@@ -32,23 +35,18 @@ impl FileLoader for HashMapFileLoader<'_> {
     }
 }
 
+/// Evaluates a `.bzl` file, in the context of the repository that contains it, once per
+/// workspace.
 #[async_recursion::async_recursion]
 pub async fn eval_bzl_recursive(
     workspace: Arc<Workspace>,
-    repo: Arc<Repository<'static>>,
     label: CanonicalLabel<'static>,
 ) -> anyhow::Result<FrozenModule> {
     let future = {
         let workspace_clone = workspace.clone();
-        let repo_clone = repo.clone();
         let label_clone = label.clone();
         workspace.get_or_add_bzl(label, move || async move {
-            if repo_clone.canonical_name() != &label_clone.repo {
-                anyhow::bail!(
-                    "eval_bzl_recursive cross-repo load unimplemented for {label_clone:?}"
-                );
-            }
-
+            let repo_clone = workspace_clone.repository(&label_clone.repo).await?;
             let path = repository_path(label_clone.package(), label_clone.name());
             let file = repo_clone.read_file(&path).await?;
             let mut content = String::new();
@@ -67,12 +65,8 @@ pub async fn eval_bzl_recursive(
                     anyhow::anyhow!("Cannot resolve repo mapping for {load_str:?}")
                 })?;
                 futures.push(
-                    eval_bzl_recursive(
-                        workspace_clone.clone(),
-                        repo_clone.clone(),
-                        canonical_load.into_owned(),
-                    )
-                    .boxed(),
+                    eval_bzl_recursive(workspace_clone.clone(), canonical_load.into_owned())
+                        .boxed(),
                 );
                 // eval_module consumes the AST, so loader keys cannot borrow from it.
                 module_ids.push(load_str.to_owned());
@@ -135,10 +129,7 @@ pub async fn eval_build(
         let canonical_load = repo
             .resolve_label(load_label)
             .ok_or_else(|| anyhow::anyhow!("Cannot resolve repo mapping for {load_str:?}"))?;
-        futures.push(
-            eval_bzl_recursive(workspace.clone(), repo.clone(), canonical_load.into_owned())
-                .boxed(),
-        );
+        futures.push(eval_bzl_recursive(workspace.clone(), canonical_load.into_owned()).boxed());
         // eval_module consumes the AST, so loader keys cannot borrow from it.
         module_ids.push(load_str.to_owned());
     }
@@ -175,8 +166,7 @@ pub async fn eval_build(
         let RuleClassId::Starlark { defining_bzl, .. } = id else {
             continue;
         };
-        let module =
-            eval_bzl_recursive(workspace.clone(), repo.clone(), defining_bzl.clone()).await?;
+        let module = eval_bzl_recursive(workspace.clone(), defining_bzl.clone()).await?;
         let rule_class = resolve_starlark_rule_class(&module, id)?;
         rule_classes.insert(id.clone(), rule_class);
     }

@@ -2,7 +2,8 @@
 
 use crate::bazel::InvocationOptions;
 use crate::bazel::label::{
-    CanonicalLabel, CanonicalRepo, MAIN_REPO, Repo, TargetPattern, TargetPatternKind,
+    BAZEL_TOOLS_REPO, CanonicalLabel, CanonicalRepo, MAIN_REPO, Repo, TargetPattern,
+    TargetPatternKind,
 };
 use crate::bazel::package::{BoxFileStore, DynFileStore, FileStore, Package, PackageId};
 use crate::bazel::repo::{LocalFileStore, PackageNotFound, Repository};
@@ -155,6 +156,9 @@ impl Workspace {
             MAIN_REPO,
             Repository::new(workspace.clone(), MAIN_REPO, files),
         );
+        workspace.add_repository(BAZEL_TOOLS_REPO, async {
+            Ok(crate::bazel::bazel_tools::repository())
+        });
         Ok(workspace)
     }
 
@@ -205,19 +209,25 @@ impl Workspace {
         .await
     }
 
+    /// Defines a repository, unless it is already defined: modules that depend on a builtin
+    /// repository like `@bazel_tools` do not replace it.
     pub fn add_repository<Fut>(&self, repo: CanonicalRepo<'static>, future: Fut)
     where
         Fut: IntoFuture<Output = Result<Repository<'static>, anyhow::Error>>,
         Fut::IntoFuture: Send + 'static,
     {
-        let future = future
-            .into_future()
-            .map_ok(Arc::new)
-            .map_err(SharedError::from);
         self.repositories
             .write()
             .unwrap()
-            .insert(repo, future.boxed().shared());
+            .entry(repo)
+            .or_insert_with(|| {
+                future
+                    .into_future()
+                    .map_ok(Arc::new)
+                    .map_err(SharedError::from)
+                    .boxed()
+                    .shared()
+            });
     }
 
     pub fn get_or_add_bzl<Fut>(

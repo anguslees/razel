@@ -1,3 +1,4 @@
+use crate::bazel::label::CanonicalRepo;
 use crate::bazel::package::{BoxFileStore, File, FileStore};
 use crate::starlark::globals::module::{ModuleBuilder, ModuleExtra, RepoExtra};
 use allocative::Allocative;
@@ -17,6 +18,23 @@ pub struct BazelDep {
     pub version: String,
     pub repo_name: String,
     pub dev_dependency: bool,
+}
+
+/// Modules whose repos keep the module name as their canonical name, as in Bazel's
+/// `ModuleKey.WELL_KNOWN_MODULES`.
+const WELL_KNOWN_MODULES: [&str; 2] = ["bazel_tools", "platforms"];
+
+/// The canonical name of the repo of a module, as in Bazel's `ModuleKey.getCanonicalRepoName()`.
+///
+/// It is `name+` when the dependency graph has a single version of the module, so that updating
+/// the module does not rename its repo. When `multiple_version_override` keeps several versions,
+/// give `version` to name the repo of each, `name+version`. Well-known modules keep their name.
+pub(crate) fn canonical_repo_name(name: &str, version: Option<&str>) -> CanonicalRepo<'static> {
+    if WELL_KNOWN_MODULES.contains(&name) {
+        CanonicalRepo::new(name.to_owned())
+    } else {
+        CanonicalRepo::new(format!("{name}+{}", version.unwrap_or_default()))
+    }
 }
 
 /// MODULE.bazel file
@@ -213,6 +231,28 @@ include("fragment.MODULE.bazel")
         std::sync::Arc::from(DynFileStore::new_box(Box::new(TypeErasingFileStore(
             InMemoryFileStore::new(files),
         ))))
+    }
+
+    #[test]
+    fn module_repos_are_named_like_bazel() {
+        assert_eq!(
+            canonical_repo_name("rules_cc", None),
+            CanonicalRepo::new("rules_cc+")
+        );
+        assert_eq!(
+            canonical_repo_name("rules_cc", Some("0.2.17")),
+            CanonicalRepo::new("rules_cc+0.2.17")
+        );
+        for version in [None, Some("1.0.0")] {
+            assert_eq!(
+                canonical_repo_name("bazel_tools", version),
+                crate::bazel::label::BAZEL_TOOLS_REPO
+            );
+            assert_eq!(
+                canonical_repo_name("platforms", version),
+                CanonicalRepo::new("platforms")
+            );
+        }
     }
 
     #[tokio::test]
