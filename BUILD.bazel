@@ -9,6 +9,9 @@ _INTEGRATION_TEST_DEPS = all_crate_deps(
     normal_dev = True,
 )
 
+# @bazel_tools, which razel embeds; see third_party/bazel_tools/update.py.
+_BAZEL_TOOLS = glob(["third_party/bazel_tools/embedded_tools/**"])
+
 # Keep generated bindings on the same Prost crate instance as Razel's Cargo dependencies.
 rust_prost_toolchain(
     name = "prost_toolchain_impl",
@@ -101,7 +104,7 @@ rust_binary(
     name = "razel",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    compile_data = [":bep_descriptor_set"],
+    compile_data = [":bep_descriptor_set"] + _BAZEL_TOOLS,
     crate_root = "src/main.rs",
     rustc_env = {
         "RAZEL_BEP_DESCRIPTOR_PATH": "$(execpath :bep_descriptor_set)",
@@ -119,7 +122,7 @@ rust_binary(
 rust_test(
     name = "unit_tests",
     aliases = aliases(),
-    compile_data = [":bep_descriptor_set"],
+    compile_data = [":bep_descriptor_set"] + _BAZEL_TOOLS,
     crate = ":razel",
     rustc_env = {
         "RAZEL_BEP_DESCRIPTOR_PATH": "$(execpath :bep_descriptor_set)",
@@ -190,7 +193,10 @@ rust_test(
     name = "cquery_tests",
     srcs = ["tests/cquery.rs"],
     aliases = aliases(),
-    data = [":razel"] + glob(["tests/fixtures/configurable_attributes/**"]),
+    data = [":razel"] + glob([
+        "tests/fixtures/bazel_tools/**",
+        "tests/fixtures/configurable_attributes/**",
+    ]),
     rustc_env = {
         "CARGO_BIN_EXE_razel": "$(rootpath :razel)",
         "CARGO_MANIFEST_DIR": ".",

@@ -126,6 +126,8 @@ http_archive(
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
 # Bazel releases matching io_bazel, to check the test harness against Bazel.
+# third_party/bazel_tools/update.py also vendors @bazel_tools from them, so
+# rerun it after changing them.
 [
     http_file(
         name = "bazel_release_" + platform.replace("-", "_"),

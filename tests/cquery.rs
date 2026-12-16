@@ -930,3 +930,46 @@ fn somepath_follows_configured_dependencies() {
     ]);
     assert_eq!(labels(&path), ["//:selected", "//:arm.txt", "//:generated"]);
 }
+
+#[test]
+fn bazel_tools_config_settings_select_configured_dependencies() {
+    let cquery = |args: &[&str]| {
+        let binary = std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("razel"))
+            .expect("razel binary should exist");
+        let output = Command::new(binary)
+            .current_dir(format!(
+                "{}/tests/fixtures/bazel_tools",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .arg("cquery")
+            .args(args)
+            .output()
+            .expect("razel should execute");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| line.rsplit_once(" (").unwrap().0.to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    for (args, selected) in [
+        (&[][..], "//:default.txt"),
+        (&["--define=distribution=debian"][..], "//:debian.txt"),
+    ] {
+        let mut args = args.to_vec();
+        args.push("deps(//:selected)");
+        assert_eq!(
+            cquery(&args),
+            [
+                "//:selected",
+                selected,
+                "@@bazel_tools//src/conditions:debian_build",
+            ]
+        );
+    }
+}

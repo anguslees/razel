@@ -1,3 +1,4 @@
+pub(crate) mod bazel_tools;
 pub(crate) mod bzlmod;
 pub(crate) mod config;
 pub(crate) mod label;

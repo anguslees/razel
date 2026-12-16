@@ -5,7 +5,8 @@ use futures::stream::BoxStream;
 
 use crate::{
     bazel::{
-        label::{ApparentRepo, CanonicalLabel, CanonicalRepo, Label, MAIN_REPO},
+        bzlmod::canonical_repo_name,
+        label::{ApparentRepo, BAZEL_TOOLS_REPO, CanonicalLabel, CanonicalRepo, Label, MAIN_REPO},
         package::{
             BoxFile, BoxFileStore, Digest, DigestFunction, DirEntry, DynFileStore, File, FileStore,
             Package, PackageId, PackageSource,
@@ -213,12 +214,18 @@ impl<'a> Repository<'a> {
             // TODO: copy overrides into Workspace
         }
 
-        let mut repo_mapping = HashMap::with_capacity(module.bazel_deps.len() + 1);
+        let mut repo_mapping = HashMap::with_capacity(module.bazel_deps.len() + 2);
         repo_mapping.insert(ApparentRepo::new(""), canonical_name.clone());
+        // Like Bazel, every module sees @bazel_tools without depending on it.
+        repo_mapping.insert(
+            ApparentRepo::new(BAZEL_TOOLS_REPO.into_name()),
+            BAZEL_TOOLS_REPO,
+        );
         for dep in module.bazel_deps {
             // TODO: this should go via a Workspace method so we can pick up overrides.
 
-            let canonical_name = CanonicalRepo::new(format!("{}+{}", dep.name, dep.version));
+            // Without multiple_version_override, there is one version of each module.
+            let canonical_name = canonical_repo_name(&dep.name, None);
             repo_mapping.insert(
                 ApparentRepo::new(dep.repo_name.clone()),
                 canonical_name.clone(),
@@ -240,6 +247,22 @@ impl<'a> Repository<'a> {
             repo_mapping: RepositoryMapping { repo_mapping },
             files,
         })
+    }
+
+    /// A repository that razel provides itself, like `@bazel_tools`, with a fixed mapping
+    /// instead of one from evaluating its `MODULE.bazel`.
+    pub(crate) fn builtin(
+        repo_name: ApparentRepo<'a>,
+        canonical_name: CanonicalRepo<'a>,
+        repo_mapping: HashMap<ApparentRepo<'a>, CanonicalRepo<'a>>,
+        files: BoxFileStore<'a>,
+    ) -> Self {
+        Self {
+            repo_name,
+            canonical_name,
+            repo_mapping: RepositoryMapping { repo_mapping },
+            files,
+        }
     }
 
     pub fn canonical_name(&self) -> &CanonicalRepo<'a> {
@@ -622,8 +645,8 @@ pub mod test {
         let files: BoxFileStore<'static> = std::sync::Arc::from(DynFileStore::new_box(Box::new(
             crate::bazel::package::TypeErasingFileStore(InMemoryFileStore::new(HashMap::new())),
         )));
-        let canonical_name = CanonicalRepo::new(String::from("root+1.0"));
-        let canonical_dep = CanonicalRepo::new(String::from("dep+1.0"));
+        let canonical_name = CanonicalRepo::new(String::from("root+"));
+        let canonical_dep = CanonicalRepo::new(String::from("dep+"));
         let repo = Repository {
             repo_name: ApparentRepo::new("root"),
             canonical_name: canonical_name.clone(),

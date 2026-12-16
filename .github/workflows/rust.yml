@@ -64,3 +64,8 @@ jobs:
       - name: Bazel Test
         # Note: test //... also builds everything
         run: bazel test //...
+
+      - name: Check vendored @bazel_tools
+        # Fails if third_party/bazel_tools is not the files of the Bazel
+        # release in MODULE.bazel with razel's patches.
+        run: python3 third_party/bazel_tools/update.py --check

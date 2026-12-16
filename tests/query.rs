@@ -573,3 +573,50 @@ fn label_values_keep_defining_module_context_while_strings_use_build_context() {
             "context_rule rule //:macro\n",
         ));
 }
+
+#[test]
+fn bazel_tools_is_visible_without_a_dependency() {
+    // The fixture loads a .bzl file from @bazel_tools, which names a target.
+    fixture_command("bazel_tools")
+        .args(["query", "deps(//:all)"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "//:debian.txt\n",
+            "//:default.txt\n",
+            "//:from_bazel_tools\n",
+            "//:selected\n",
+            "@@bazel_tools//src/conditions:debian_build\n",
+        ));
+}
+
+#[test]
+fn bazel_tools_packages_load_from_razel() {
+    fixture_command("bazel_tools")
+        .args([
+            "query",
+            "--output=label_kind",
+            "@bazel_tools//tools/bash/runfiles:all + @bazel_tools//src/conditions:debian_build",
+        ])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "config_setting rule @@bazel_tools//src/conditions:debian_build\n",
+            "alias rule @@bazel_tools//tools/bash/runfiles:runfiles\n",
+        ));
+
+    // Packages of @bazel_tools are found under a directory, like those of any repository.
+    fixture_command("bazel_tools")
+        .args(["query", "@bazel_tools//tools/bash/..."])
+        .assert()
+        .success()
+        .stdout("@@bazel_tools//tools/bash/runfiles:runfiles\n");
+
+    fixture_command("bazel_tools")
+        .args(["query", "@bazel_tools//tools/missing:all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Package 'tools/missing' not found",
+        ));
+}
