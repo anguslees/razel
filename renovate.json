@@ -5,5 +5,12 @@
   ],
   "gitIgnoredAuthors": [
     "41898282+github-actions[bot]@users.noreply.github.com"
+  ],
+  "packageRules": [
+    {
+      "description": "NativeLink crates share types, so they must be updated together.",
+      "matchPackageNames": ["nativelink", "nativelink-config"],
+      "groupName": "nativelink"
+    }
   ]
 }
