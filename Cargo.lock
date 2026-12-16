@@ -1966,7 +1966,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2954,15 +2954,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3553,9 +3544,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mimalloc",
- "nativelink-config 1.10.0",
- "nativelink-error 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-proto",
  "nativelink-scheduler",
  "nativelink-service",
  "nativelink-store",
@@ -3573,60 +3564,18 @@ dependencies = [
 
 [[package]]
 name = "nativelink-config"
-version = "1.9.5"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.9.5#6332de223b27ae6b45660f9cc60b0af70301b069"
-dependencies = [
- "byte-unit",
- "jiff",
- "nativelink-error 1.9.5",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "serde_json5",
- "shellexpand",
- "tracing",
-]
-
-[[package]]
-name = "nativelink-config"
 version = "1.10.0"
 source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
 dependencies = [
  "byte-unit",
  "jiff",
- "nativelink-error 1.10.0",
+ "nativelink-error",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "serde_json5",
  "shellexpand",
  "tracing",
-]
-
-[[package]]
-name = "nativelink-error"
-version = "1.9.5"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.9.5#6332de223b27ae6b45660f9cc60b0af70301b069"
-dependencies = [
- "base64 0.22.1",
- "caps",
- "jiff",
- "mongodb",
- "nativelink-metric 1.9.5",
- "nativelink-proto 1.9.5",
- "prost",
- "prost-types",
- "redis",
- "reqwest",
- "rustls-pki-types",
- "serde",
- "serde_json5",
- "tokio",
- "tonic",
- "url",
- "uuid",
- "walkdir",
- "zip",
 ]
 
 [[package]]
@@ -3639,8 +3588,8 @@ dependencies = [
  "cc",
  "jiff",
  "mongodb",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-metric",
+ "nativelink-proto",
  "prost",
  "prost-types",
  "redis",
@@ -3658,36 +3607,14 @@ dependencies = [
 
 [[package]]
 name = "nativelink-metric"
-version = "1.9.5"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.9.5#6332de223b27ae6b45660f9cc60b0af70301b069"
-dependencies = [
- "async-lock",
- "nativelink-metric-macro-derive 1.9.5",
- "parking_lot",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "nativelink-metric"
 version = "1.10.0"
 source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
 dependencies = [
  "async-lock",
- "nativelink-metric-macro-derive 1.10.0",
+ "nativelink-metric-macro-derive",
  "parking_lot",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "nativelink-metric-macro-derive"
-version = "1.9.5"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.9.5#6332de223b27ae6b45660f9cc60b0af70301b069"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -3698,18 +3625,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "nativelink-proto"
-version = "1.9.5"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.9.5#6332de223b27ae6b45660f9cc60b0af70301b069"
-dependencies = [
- "derive_more 2.1.1",
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -3750,10 +3665,10 @@ dependencies = [
  "jiff",
  "lru",
  "mock_instant",
- "nativelink-config 1.10.0",
- "nativelink-error 1.10.0",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-store",
  "nativelink-util",
  "opentelemetry",
@@ -3784,10 +3699,10 @@ dependencies = [
  "futures",
  "http-body-util",
  "hyper",
- "nativelink-config 1.10.0",
- "nativelink-error 1.10.0",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-scheduler",
  "nativelink-store",
  "nativelink-util",
@@ -3841,15 +3756,15 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "itertools 0.14.0",
+ "itertools",
  "jiff",
  "libc",
  "lz4_flex",
  "mongodb",
- "nativelink-config 1.10.0",
- "nativelink-error 1.10.0",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-redis-tester",
  "nativelink-util",
  "opentelemetry",
@@ -3896,10 +3811,10 @@ dependencies = [
  "libc",
  "lru",
  "mock_instant",
- "nativelink-config 1.10.0",
- "nativelink-error 1.10.0",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-http",
@@ -3944,10 +3859,10 @@ dependencies = [
  "formatx",
  "futures",
  "libc",
- "nativelink-config 1.10.0",
- "nativelink-error 1.10.0",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-store",
  "nativelink-util",
  "opentelemetry",
@@ -4037,7 +3952,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4608,7 +4523,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.15.0",
+ "itertools",
  "log",
  "multimap",
  "petgraph",
@@ -4627,7 +4542,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4900,7 +4815,7 @@ dependencies = [
  "md-5",
  "mur3",
  "nativelink",
- "nativelink-config 1.9.5",
+ "nativelink-config",
  "predicates",
  "proptest",
  "prost",
@@ -5189,7 +5104,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5257,7 +5172,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5700,7 +5615,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94bf565ee1681b4473aa5a9d71d807347c28021bd1d8947cb626b02f42a0141f"
 dependencies = [
- "itertools 0.14.0",
+ "itertools",
  "quickcheck",
 ]
 
@@ -5770,7 +5685,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "inventory",
- "itertools 0.14.0",
+ "itertools",
  "maplit",
  "memoffset",
  "num-bigint",
@@ -6011,7 +5926,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6894,7 +6809,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
