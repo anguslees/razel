@@ -7,19 +7,19 @@
 //! into `third_party/bazel_tools/embedded_tools`, applies razel's patches, and generates
 //! [`files`], which lists them. They cost no file I/O, and each is only parsed once it is loaded.
 //!
-//! Its `MODULE.bazel` is not evaluated: `update.py` records its `bazel_dep()`s, which give the
-//! repo mapping. Razel does not support module extensions yet, so the repos that they define
-//! for `@bazel_tools`, like `@local_config_xcode`, are not mapped.
+//! `@bazel_tools` is also the module `bazel_tools`, which Bazel has built in: no registry has it,
+//! and it has no version. Its `MODULE.bazel` file is one of the embedded files, so module
+//! resolution reads it from here, like the file of any other module.
 
-use crate::bazel::bzlmod::canonical_repo_name;
-use crate::bazel::label::{ApparentRepo, BAZEL_TOOLS_REPO, CanonicalRepo, MAIN_REPO};
+use crate::bazel::bzlmod::module_file::{ModuleFile, eval_bazel_tools_module_file};
+use crate::bazel::label::{ApparentRepo, BAZEL_TOOLS_REPO, CanonicalRepo};
 use crate::bazel::package::{
     BoxFileStore, Digest, DigestFunction, DirEntry, DynFileStore, File, FileStore,
     TypeErasingFileStore,
 };
 use crate::bazel::repo::Repository;
+use crate::workspace::Workspace;
 use futures::future::{BoxFuture, FutureExt, ready};
-use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
@@ -38,10 +38,6 @@ macro_rules! embedded_files {
 }
 
 mod files;
-
-/// A `bazel_dep()` of `@bazel_tools`: the module's name, the version it requires, and the name of
-/// its repo, if `@bazel_tools` sees it.
-type Dependency = (&'static str, &'static str, Option<&'static str>);
 
 /// Files, as (path, contents) pairs sorted by path.
 type Files = &'static [(&'static str, &'static str)];
@@ -74,40 +70,43 @@ const fn precedes(left: &[u8], right: &[u8]) -> bool {
     left.len() < right.len()
 }
 
-/// `@bazel_tools`, which razel provides itself rather than fetching.
-pub(crate) fn repository() -> Repository<'static> {
-    let files: BoxFileStore<'static> = Arc::from(DynFileStore::new_box(Box::new(
-        TypeErasingFileStore(EmbeddedFileStore::new(files::FILES)),
-    )));
-    Repository::builtin(
-        ApparentRepo::new(BAZEL_TOOLS_REPO.into_name()),
-        BAZEL_TOOLS_REPO,
-        repo_mapping(files::DEPENDENCIES),
-        files,
-    )
+/// The Bazel release that `@bazel_tools` is from. It is the version of Bazel that razel is
+/// compatible with, so that the tools are those of the Bazel that razel behaves like.
+pub(crate) const BAZEL_VERSION: &str = files::BAZEL_VERSION;
+
+/// The files of `@bazel_tools`.
+pub(crate) fn files() -> BoxFileStore<'static> {
+    Arc::from(DynFileStore::new_box(Box::new(TypeErasingFileStore(
+        EmbeddedFileStore::new(files::FILES),
+    ))))
 }
 
-fn repo_mapping(
-    dependencies: &[Dependency],
-) -> HashMap<ApparentRepo<'static>, CanonicalRepo<'static>> {
-    let mut mapping = HashMap::with_capacity(dependencies.len() + 2);
-    // Like in Bazel, `@//` names the main repo from any repo.
-    mapping.insert(ApparentRepo::new(""), MAIN_REPO);
-    mapping.insert(
-        ApparentRepo::new(BAZEL_TOOLS_REPO.into_name()),
-        BAZEL_TOOLS_REPO,
-    );
-    // Module resolution may pick a later version than @bazel_tools requires, but there is one
-    // version of each module, so the version is not part of the repo name.
-    for &(name, _version, repo_name) in dependencies {
-        if let Some(repo_name) = repo_name {
-            mapping.insert(
-                ApparentRepo::new(repo_name),
-                canonical_repo_name(name, None),
-            );
-        }
+/// What the `MODULE.bazel` file of `@bazel_tools` declares.
+pub(crate) async fn module_file() -> anyhow::Result<Arc<ModuleFile>> {
+    eval_bazel_tools_module_file(&files()).await.map(Arc::new)
+}
+
+/// `@bazel_tools`, which razel provides itself rather than fetching.
+///
+/// It sees the repositories of the modules that its `MODULE.bazel` file depends on, as the
+/// workspace's modules name them. It doesn't see the repositories that module extensions define
+/// for it, like `@local_config_xcode`: razel doesn't support module extensions yet, and their
+/// names depend on the extensions that the modules before `bazel_tools` use.
+pub(crate) async fn repository(workspace: &Workspace) -> anyhow::Result<Repository<'static>> {
+    let module = module_file().await?;
+    let mapping = workspace.bazel_tools_repo_mapping(&module).await?;
+    let mut repo_mapping = std::collections::HashMap::with_capacity(mapping.len());
+    for (apparent, canonical) in mapping {
+        let canonical = CanonicalRepo::new(canonical);
+        workspace.add_unavailable_repository(&canonical);
+        repo_mapping.insert(ApparentRepo::new(apparent), canonical);
     }
-    mapping
+    Ok(Repository::builtin(
+        ApparentRepo::new(module.repo_name.clone()),
+        BAZEL_TOOLS_REPO,
+        repo_mapping,
+        files(),
+    ))
 }
 
 /// Files embedded in razel's binary.
@@ -210,6 +209,7 @@ impl File for EmbeddedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_cache::testing::FakeHttp;
     use crate::starlark::eval::DIALECT_BUILD;
     use starlark::syntax::AstModule;
     use tokio::io::AsyncReadExt;
@@ -308,33 +308,135 @@ mod tests {
         assert!(!precedes(b"tools/cpp", b"tools/BUILD"));
     }
 
-    #[test]
-    fn repo_mapping_follows_module_dependencies() {
-        let mapping = repo_mapping(&[
-            ("platforms", "1.0.0", Some("platforms")),
-            ("protobuf", "33.4", Some("com_google_protobuf")),
-            ("bazel_features", "1.42.1", None),
-        ]);
-        let resolve = |name: &str| mapping.get(&ApparentRepo::new(name)).cloned();
-        assert_eq!(resolve(""), Some(MAIN_REPO));
-        assert_eq!(resolve("bazel_tools"), Some(BAZEL_TOOLS_REPO));
-        assert_eq!(resolve("platforms"), Some(CanonicalRepo::new("platforms")));
-        assert_eq!(
-            resolve("com_google_protobuf"),
-            Some(CanonicalRepo::new("protobuf+"))
+    #[tokio::test]
+    async fn module_file_is_the_vendored_one() {
+        let module = module_file().await.unwrap();
+        assert_eq!(module.name, "bazel_tools");
+        // Like Bazel's, the module has no version: it isn't from a registry.
+        assert!(module.version.is_empty());
+        assert_eq!(module.repo_name, "bazel_tools");
+        // It doesn't depend on itself.
+        assert!(!module.deps.contains_key("bazel_tools"));
+        let dep = |repo_name: &str| module.deps[repo_name].name.as_str();
+        assert_eq!(dep("platforms"), "platforms");
+        assert_eq!(dep("com_google_protobuf"), "protobuf");
+        // Dependencies with `repo_name = None` name no repository.
+        assert!(!module.deps.contains_key("bazel_features"));
+        assert!(
+            module
+                .nodep_deps
+                .iter()
+                .any(|dep| dep.name == "bazel_features")
         );
-        assert_eq!(resolve("protobuf"), None);
-        assert_eq!(resolve("bazel_features"), None);
-        assert_eq!(mapping.len(), 4);
+        // A module that isn't the root module has no overrides.
+        assert!(module.overrides.is_empty());
+        assert!(!module.toolchains.is_empty());
+        assert!(
+            module
+                .extension_usages
+                .iter()
+                .any(|usage| usage.imports.contains_key("local_config_xcode"))
+        );
+    }
+
+    #[test]
+    fn bazel_version_is_a_release() {
+        let numbers = BAZEL_VERSION.split('.').collect::<Vec<_>>();
+        assert_eq!(numbers.len(), 3, "{BAZEL_VERSION}");
+        assert!(
+            numbers.iter().all(|number| number.parse::<u32>().is_ok()),
+            "{BAZEL_VERSION}"
+        );
+    }
+
+    /// A workspace whose `MODULE.bazel` file is `module`, with what it asks HTTP servers for.
+    async fn workspace(module: &str) -> (Arc<Workspace>, Arc<FakeHttp>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("MODULE.bazel"), module).unwrap();
+        let options = Arc::new(crate::bazel::InvocationOptions::default());
+        let http = Arc::new(FakeHttp::default());
+        let workspace = Workspace::with_http(directory.path(), options, http.clone())
+            .await
+            .unwrap();
+        (workspace, http, directory)
     }
 
     #[tokio::test]
     async fn repository_reads_vendored_packages() {
-        let repository = repository();
+        let (workspace, _, _directory) =
+            workspace("module(name = \"reads_vendored_packages\")").await;
+        let repository = workspace.repository(&BAZEL_TOOLS_REPO).await.unwrap();
         assert_eq!(repository.canonical_name(), &BAZEL_TOOLS_REPO);
         let package = repository.read_package("tools/sh").await.unwrap();
         assert_eq!(package.build_file_name(), "BUILD");
         assert!(repository.read_file("MODULE.bazel").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn repository_sees_the_modules_that_bazel_tools_depends_on() {
+        let (workspace, http, _directory) = workspace("module(name = \"sees_dependencies\")").await;
+        let repository = workspace.repository(&BAZEL_TOOLS_REPO).await.unwrap();
+        workspace.main_repo().await.unwrap();
+        // The names take the `MODULE.bazel` files of the workspace and of `@bazel_tools` to
+        // know, which are both here: nothing is downloaded.
+        assert_eq!(http.requests(), Vec::<String>::new());
+        let resolve = |name: &str| {
+            repository
+                .resolve_repo(&ApparentRepo::new(name))
+                .map(|repo| repo.to_string())
+        };
+        assert_eq!(resolve("bazel_tools").as_deref(), Some("@@bazel_tools"));
+        assert_eq!(resolve("platforms").as_deref(), Some("@@platforms"));
+        assert_eq!(resolve("rules_cc").as_deref(), Some("@@rules_cc+"));
+        assert_eq!(
+            resolve("com_google_protobuf").as_deref(),
+            Some("@@protobuf+")
+        );
+        // A module sees a dependency by the name that it gives it, not by the module's name.
+        assert_eq!(resolve("protobuf"), None);
+        assert_eq!(resolve("bazel_features"), None);
+        // Like in Bazel, only the root module sees the main repository as `@`, and
+        // `@bazel_tools` doesn't see the root module.
+        assert_eq!(resolve(""), None);
+        assert_eq!(resolve("sees_dependencies"), None);
+        // Razel doesn't support module extensions yet.
+        assert_eq!(resolve("local_config_xcode"), None);
+
+        // Razel can't fetch the repositories of the other modules yet.
+        let error = workspace
+            .repository(&CanonicalRepo::new("rules_cc+"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(
+                "razel can't fetch repositories yet, so the repository `@@rules_cc+` is not \
+                 available"
+            ),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repository_sees_the_root_module_and_its_overrides() {
+        // A workspace that is one of the modules that `bazel_tools` depends on, as the
+        // workspace of each of those modules is.
+        let (workspace, _, _directory) = workspace(
+            "module(name = \"rules_cc\", version = \"9.9.9\")\n\
+             local_path_override(module_name = \"platforms\", path = \"../platforms\")\n\
+             single_version_override(module_name = \"zlib\", version = \"1.3.1.bcr.5\")\n",
+        )
+        .await;
+        let repository = workspace.repository(&BAZEL_TOOLS_REPO).await.unwrap();
+        let resolve = |name: &str| {
+            repository
+                .resolve_repo(&ApparentRepo::new(name))
+                .map(|repo| repo.to_string())
+        };
+        // The root module is the `rules_cc` that every module depends on.
+        assert_eq!(resolve("rules_cc").as_deref(), Some("@@"));
+        // Overrides change where a module is from, but not the name of its repository.
+        assert_eq!(resolve("platforms").as_deref(), Some("@@platforms"));
+        assert_eq!(resolve("zlib").as_deref(), Some("@@zlib+"));
     }
 
     /// Every vendored Starlark file parses, so loading one only fails on what razel does not

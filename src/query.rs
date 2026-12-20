@@ -304,14 +304,9 @@ mod tests {
                 .write_str("filegroup(name = \"z\")\nfilegroup(name = \"y\")\n")
                 .unwrap();
         }
-        let workspace = Workspace::new(
-            temp.path(),
-            Arc::new(InvocationOptions {
-                ignore_dev_dependency: false,
-            }),
-        )
-        .await
-        .unwrap();
+        let workspace = Workspace::new(temp.path(), Arc::new(InvocationOptions::default()))
+            .await
+            .unwrap();
         let expr = crate::query_syntax::Expr::String("//...");
         let labels = Scope::new(LoadingEnvironment { workspace })
             .eval(&expr, Order::Sorted)

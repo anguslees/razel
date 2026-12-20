@@ -5,8 +5,7 @@ use futures::stream::BoxStream;
 
 use crate::{
     bazel::{
-        bzlmod::canonical_repo_name,
-        label::{ApparentRepo, BAZEL_TOOLS_REPO, CanonicalLabel, CanonicalRepo, Label, MAIN_REPO},
+        label::{ApparentRepo, CanonicalLabel, CanonicalRepo, Label, MAIN_REPO},
         package::{
             BoxFile, BoxFileStore, Digest, DigestFunction, DirEntry, DynFileStore, File, FileStore,
             Package, PackageId, PackageSource,
@@ -60,6 +59,13 @@ impl<'a> RepositoryMapping<'a> {
     {
         label.into_canonical(|apparent| self.resolve_repo(apparent))
     }
+}
+
+/// The error for a repository whose files razel doesn't have: it can't fetch repositories yet.
+pub(crate) fn unavailable(repo: &CanonicalRepo<'_>) -> anyhow::Error {
+    anyhow::anyhow!(
+        "razel can't fetch repositories yet, so the repository `{repo}` is not available"
+    )
 }
 
 /// A symbolic link leads back to a directory that contains it, as `self -> .` does, so recursive
@@ -200,46 +206,21 @@ impl<'a> Repository<'a> {
     where
         'a: 'static,
     {
-        let is_root = canonical_name == MAIN_REPO;
-        // Pass the file store to eval_module to handle reading MODULE.bazel and includes
-        let module = crate::bazel::bzlmod::eval_module(
-            &files,
-            "MODULE.bazel",
-            is_root,
-            workspace.invocation_options().ignore_dev_dependency,
-        )
-        .await?;
+        // Only the main repository has files yet: the others would have to be fetched.
+        if canonical_name != MAIN_REPO {
+            return Err(unavailable(&canonical_name));
+        }
+        let module = workspace.root_module().await?;
+        let mapping = workspace.main_repo_mapping().await?;
 
-        if is_root {
-            // TODO: copy overrides into Workspace
+        let mut repo_mapping = HashMap::with_capacity(mapping.len());
+        for (apparent, canonical) in mapping {
+            let canonical = CanonicalRepo::new(canonical);
+            workspace.add_unavailable_repository(&canonical);
+            repo_mapping.insert(ApparentRepo::new(apparent), canonical);
         }
 
-        let mut repo_mapping = HashMap::with_capacity(module.bazel_deps.len() + 2);
-        repo_mapping.insert(ApparentRepo::new(""), canonical_name.clone());
-        // Like Bazel, every module sees @bazel_tools without depending on it.
-        repo_mapping.insert(
-            ApparentRepo::new(BAZEL_TOOLS_REPO.into_name()),
-            BAZEL_TOOLS_REPO,
-        );
-        for dep in module.bazel_deps {
-            // TODO: this should go via a Workspace method so we can pick up overrides.
-
-            // Without multiple_version_override, there is one version of each module.
-            let canonical_name = canonical_repo_name(&dep.name, None);
-            repo_mapping.insert(
-                ApparentRepo::new(dep.repo_name.clone()),
-                canonical_name.clone(),
-            );
-
-            // Create Repository in Workspace (if it doesn't already exist)
-            // TODO: This bit should move into a method on Workspace
-            let repo = async {
-                anyhow::bail!("Not implemented");
-            };
-            workspace.add_repository(canonical_name, repo);
-        }
-
-        let repo_name = ApparentRepo::new(module.repo_name);
+        let repo_name = ApparentRepo::new(module.repo_name.clone());
 
         Ok(Self {
             repo_name,
@@ -249,8 +230,8 @@ impl<'a> Repository<'a> {
         })
     }
 
-    /// A repository that razel provides itself, like `@bazel_tools`, with a fixed mapping
-    /// instead of one from evaluating its `MODULE.bazel`.
+    /// A repository that razel provides itself, like `@bazel_tools`, which sees the
+    /// repositories of `repo_mapping`.
     pub(crate) fn builtin(
         repo_name: ApparentRepo<'a>,
         canonical_name: CanonicalRepo<'a>,
