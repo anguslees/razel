@@ -221,6 +221,68 @@ fn bazel_tools_is_the_module_that_razel_has_built_in() {
 }
 
 #[test]
+fn file_registry_urls_have_their_paths_escaped() {
+    // The registry is in a directory with a space in its name, in a workspace with one.
+    let temp = workspace();
+    let workspace = temp.child("my ws");
+    std::fs::create_dir(workspace.path()).unwrap();
+    std::fs::rename(
+        temp.child("MODULE.bazel").path(),
+        workspace.child("MODULE.bazel").path(),
+    )
+    .unwrap();
+    std::fs::rename(
+        temp.child("registry").path(),
+        workspace.child("my registry").path(),
+    )
+    .unwrap();
+    let razel_mod = |registry: &str| {
+        let binary = std::fs::canonicalize(assert_cmd::cargo::cargo_bin!("razel")).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(workspace.path())
+            .args(["mod", &format!("--registry={registry}")]);
+        command
+    };
+
+    let root = std::fs::canonicalize(workspace.path()).unwrap();
+    let root = root.display().to_string();
+    let encoded_root = root.replace(' ', "%20");
+    for registry in [
+        // Bazel rejects `%workspace%` in a workspace with such a path.
+        "file://%workspace%/my%20registry".to_owned(),
+        format!("file://{encoded_root}/my%20registry"),
+    ] {
+        razel_mod(&registry)
+            .args(["graph", "--depth=1", "--check_direct_dependencies=off"])
+            .assert()
+            .success()
+            .stdout("<root> (root@0.1)\n├───a@1.0 \n├───b@1.1 \n└───dev@1.0 \n\n");
+        // The URL of a file of the registry keeps the escapes.
+        razel_mod(&registry)
+            .args(["show_repo", "a", "--check_direct_dependencies=off"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "  remote_module_file_urls = \
+                 [\"file://{encoded_root}/my%20registry/modules/a/1.0/MODULE.bazel\"],\n"
+            )));
+    }
+
+    // Like in Bazel, a space is not a character of a URL.
+    let registry = format!("file://{encoded_root}/my registry");
+    razel_mod(&registry)
+        .arg("graph")
+        .assert()
+        .code(37)
+        .stdout("")
+        .stderr(predicate::str::contains(format!(
+            "Invalid registry URL: {registry}: Illegal character in path at index {}: {registry}",
+            registry.find(' ').unwrap()
+        )));
+}
+
+#[test]
 fn ignore_dev_dependency_drops_the_root_modules_dev_dependencies() {
     let workspace = workspace();
     razel_mod(&workspace)

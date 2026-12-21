@@ -122,6 +122,11 @@ pub(crate) async fn resolve(
         overrides,
         loaded: Mutex::default(),
     };
+    // Like Bazel, a registry that can't be one fails the resolution, whether or not a module
+    // would be looked for in it.
+    for url in resolver.registry_urls() {
+        resolver.registries.get(url)?;
+    }
     let discovered = resolver.discover().await?;
 
     let names = discovered
@@ -243,6 +248,14 @@ impl Resolver<'_> {
         }
     }
 
+    /// The URLs of the registries to look for modules in, in order.
+    fn registry_urls(&self) -> Vec<&str> {
+        if self.options.registries.is_empty() {
+            return vec![DEFAULT_REGISTRY];
+        }
+        self.options.registries.iter().map(String::as_str).collect()
+    }
+
     /// Reads the `MODULE.bazel` file of each module that the root module depends on, at each
     /// version that a module asks for.
     ///
@@ -349,8 +362,7 @@ impl Resolver<'_> {
         // An override may name the one registry to take the module from.
         let registries = match module_override.and_then(Override::registry) {
             Some(registry) => vec![registry],
-            None if self.options.registries.is_empty() => vec![DEFAULT_REGISTRY],
-            None => self.options.registries.iter().map(String::as_str).collect(),
+            None => self.registry_urls(),
         };
         let mut not_found = Vec::new();
         for url in registries {
@@ -1065,6 +1077,22 @@ mod tests {
             ),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    async fn registry_urls_are_checked_first() {
+        // No module is looked for in the second registry, or at all.
+        let options = ResolutionOptions {
+            registries: vec![REGISTRY.to_owned(), "file:///my registry".to_owned()],
+            ..ResolutionOptions::default()
+        };
+        let (graph, http) = resolve_files("", &[], Path::new("/ws"), &options).await;
+        assert_eq!(
+            format!("{:#}", graph.unwrap_err()),
+            "Invalid registry URL: file:///my registry: Illegal character in path at index 10: \
+             file:///my registry"
+        );
+        assert_eq!(http.requests(), Vec::<String>::new());
     }
 
     #[tokio::test]
