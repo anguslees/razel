@@ -389,7 +389,7 @@ fn exit_codes_are_bazels() {
         .stdout("")
         .stderr(predicate::str::contains(format!(
             "in module dependency chain <root> -> missing@1.0: module missing@1.0 not found in \
-             registries:\n* {}: not found",
+             registries:\n* {}/modules/missing/1.0/MODULE.bazel: not found",
             registry_url(&workspace)
         )));
 

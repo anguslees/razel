@@ -368,7 +368,8 @@ impl Resolver<'_> {
         for url in registries {
             let registry = self.registries.get(url)?;
             let Some(module_file) = registry.module_file(key).await? else {
-                not_found.push(format!("* {}: not found", registry.url()));
+                // Like Bazel, name the file that the registry doesn't have.
+                not_found.push(format!("* {}: not found", registry.module_file_url(key)));
                 continue;
             };
             let content = String::from_utf8(module_file.content.to_vec())
@@ -1004,7 +1005,8 @@ mod tests {
         assert_eq!(
             format!("{:#}", resolve(pinned, options()).await.unwrap_err()),
             "in module dependency chain <root> -> bazel_tools@1.0: module bazel_tools@1.0 not \
-             found in registries:\n* https://registry.example: not found"
+             found in registries:\n* \
+             https://registry.example/modules/bazel_tools/1.0/MODULE.bazel: not found"
         );
         let unpinned = "single_version_override(module_name = 'bazel_tools')";
         assert_eq!(
@@ -1065,8 +1067,9 @@ mod tests {
         assert_eq!(
             format!("{:#}", graph.unwrap_err()),
             "in module dependency chain <root> -> a@1.0 -> missing@2.0: module missing@2.0 not \
-             found in registries:\n* https://registry.example: not found\n* \
-             https://second.example/: not found"
+             found in registries:\n\
+             * https://registry.example/modules/missing/2.0/MODULE.bazel: not found\n\
+             * https://second.example/modules/missing/2.0/MODULE.bazel: not found"
         );
 
         let message = error(&dep("a", ""), []).await;

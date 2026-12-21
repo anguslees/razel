@@ -290,15 +290,24 @@ impl Registry {
             .map(Option::as_ref)
     }
 
+    /// The URL of the `MODULE.bazel` file of the module `key`, whether or not the registry has
+    /// that version of the module.
+    pub(crate) fn module_file_url(&self, key: &ModuleKey) -> String {
+        join_url(&self.url, &Self::module_file_parts(key))
+    }
+
+    fn module_file_parts(key: &ModuleKey) -> [&str; 4] {
+        ["modules", &key.name, key.version.as_str(), "MODULE.bazel"]
+    }
+
     /// The `MODULE.bazel` file of the module `key`, or `None` if the registry doesn't have that
     /// version of the module.
     pub(crate) async fn module_file(
         &self,
         key: &ModuleKey,
     ) -> anyhow::Result<Option<RegistryModuleFile>> {
-        let parts = ["modules", &key.name, key.version.as_str(), "MODULE.bazel"];
         let file = self
-            .get(&parts)
+            .get(&Self::module_file_parts(key))
             .await
             .with_context(|| format!("Error accessing registry {}", self.url))?;
         Ok(file.map(|(url, content)| RegistryModuleFile { url, content }))
@@ -569,6 +578,10 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        assert_eq!(
+            registry.module_file_url(&key("foo", "2.0+build")),
+            "https://registry.example/modules/foo/2.0/MODULE.bazel"
         );
         assert_eq!(
             http.requests(),
