@@ -330,6 +330,12 @@ impl ModuleContext {
         }
 
         let mut extension_usages = Vec::new();
+        // The overrides of repositories, each with the repository that it replaces and the name
+        // of its extension, in their order.
+        let mut overrides = Vec::new();
+        // The overrides of the repositories that the module imports, by the names that the
+        // module has for those.
+        let mut overridden_imports = HashMap::new();
         for builder in state.usages {
             if builder.detached {
                 continue;
@@ -344,21 +350,45 @@ impl ModuleContext {
                         usage.extension_name
                     );
                 }
-                let imported = usage
+                let imported_as = usage
                     .imports
-                    .values()
-                    .any(|exported| exported == overridden);
-                if imported && !repo_override.must_exist {
-                    anyhow::bail!(
-                        "Cannot import repo '{overridden}' that has been injected into module \
-                         extension '{}' at {}. Please refer to {} directly.",
-                        usage.extension_name,
-                        repo_override.location,
-                        ApparentRepo::new(overriding.as_str())
-                    );
+                    .iter()
+                    .find(|(_, exported)| *exported == overridden)
+                    .map(|(local, _)| local);
+                if let Some(imported_as) = imported_as {
+                    if !repo_override.must_exist {
+                        anyhow::bail!(
+                            "Cannot import repo '{overridden}' that has been injected into \
+                             module extension '{}' at {}. Please refer to {} directly.",
+                            usage.extension_name,
+                            repo_override.location,
+                            ApparentRepo::new(overriding.as_str())
+                        );
+                    }
+                    overridden_imports.insert(imported_as.clone(), repo_override.clone());
                 }
+                overrides.push((
+                    overridden.clone(),
+                    usage.extension_name.clone(),
+                    repo_override.clone(),
+                ));
             }
             extension_usages.push(usage);
+        }
+        // Like Bazel, a repository that replaces another can't be replaced itself, whichever
+        // extensions the two are of. That way a replacement is made in one step, and there is
+        // no cycle of them.
+        for (overridden, extension_name, repo_override) in &overrides {
+            let overriding = &repo_override.overriding_repo_name;
+            if let Some(replacement) = overridden_imports.get(overriding) {
+                anyhow::bail!(
+                    "The repo '{overriding}' used as an override for '{overridden}' in module \
+                     extension '{extension_name}' is itself overridden with '{}' at {}, which is \
+                     not supported.",
+                    replacement.overriding_repo_name,
+                    replacement.location
+                );
+            }
         }
 
         Ok(ModuleFile {

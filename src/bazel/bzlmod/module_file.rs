@@ -1286,6 +1286,81 @@ inject_repo(ext, injected = "dep")
         }
     }
 
+    /// A module with the dependencies `a` and `b`, the extension `ext` as `ext`, and `content`.
+    async fn eval_with_extension(content: &str) -> anyhow::Result<ModuleFile> {
+        let module = format!(
+            "bazel_dep(name = 'a', version = '1')\nbazel_dep(name = 'b', version = '1')\n\
+             ext = use_extension('@a//:ext.bzl', 'ext')\n{content}"
+        );
+        eval_root(&module).await
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_replaces_another_cannot_be_replaced() {
+        // The messages are Bazel 9.3.3's for these files, but for where the calls are.
+        for (content, message) in [
+            // A chain: `x` is `y`, which is `b`.
+            (
+                "use_repo(ext, 'x', 'y')\noverride_repo(ext, x = 'y', y = 'b')",
+                "The repo 'y' used as an override for 'x' in module extension 'ext' is itself \
+                 overridden with 'b' at /ws/MODULE.bazel:5:1, which is not supported.",
+            ),
+            // A cycle. Bazel reports whichever of the two its hash map has first.
+            (
+                "use_repo(ext, 'x', 'y')\noverride_repo(ext, x = 'y', y = 'x')",
+                "The repo 'y' used as an override for 'x' in module extension 'ext' is itself \
+                 overridden with 'x' at /ws/MODULE.bazel:5:1, which is not supported.",
+            ),
+            (
+                "use_repo(ext, 'x')\noverride_repo(ext, x = 'x')",
+                "The repo 'x' used as an override for 'x' in module extension 'ext' is itself \
+                 overridden with 'x' at /ws/MODULE.bazel:5:1, which is not supported.",
+            ),
+            // The replacement is of another extension, and is replaced after it is used.
+            (
+                "use_repo(ext, 'x')\next2 = use_extension('@b//:ext.bzl', 'ext')\n\
+                 use_repo(ext2, 'y')\noverride_repo(ext, x = 'y')\noverride_repo(ext2, y = 'b')",
+                "The repo 'y' used as an override for 'x' in module extension 'ext' is itself \
+                 overridden with 'b' at /ws/MODULE.bazel:8:1, which is not supported.",
+            ),
+            // A repository that is injected is replaced too.
+            (
+                "use_repo(ext, 'y')\noverride_repo(ext, y = 'b')\ninject_repo(ext, z = 'y')",
+                "The repo 'y' used as an override for 'z' in module extension 'ext' is itself \
+                 overridden with 'b' at /ws/MODULE.bazel:5:1, which is not supported.",
+            ),
+            // The names are those that the module has for the repositories.
+            (
+                "use_repo(ext, local_x = 'x', local_y = 'y')\n\
+                 override_repo(ext, x = 'local_y', y = 'b')",
+                "The repo 'local_y' used as an override for 'x' in module extension 'ext' is \
+                 itself overridden with 'b' at /ws/MODULE.bazel:5:1, which is not supported.",
+            ),
+        ] {
+            let error = eval_with_extension(content).await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.ends_with(message), "{content}: {error}");
+        }
+
+        // Bazel accepts these, which have no repository that is both.
+        for content in [
+            "use_repo(ext, 'x', 'y')\noverride_repo(ext, x = 'b')",
+            // A repository may replace several.
+            "use_repo(ext, 'x', 'y')\noverride_repo(ext, x = 'b', y = 'b', q = 'a')",
+            // `x` replaces a repository that the module doesn't import, and isn't replaced.
+            "use_repo(ext, 'x')\noverride_repo(ext, unimported = 'x')",
+            // The replacement is of another extension, and isn't replaced.
+            "use_repo(ext, 'x')\next2 = use_extension('@b//:ext.bzl', 'ext')\n\
+             use_repo(ext2, 'y')\noverride_repo(ext, x = 'y')",
+            // The extension's `b` is replaced, which the module doesn't import. The module's
+            // `b` is another repository, which may replace one.
+            "use_repo(ext, 'x')\noverride_repo(ext, b = 'a', x = 'b')",
+        ] {
+            let result = eval_with_extension(content).await;
+            result.unwrap_or_else(|error| panic!("{content}: {error:#}"));
+        }
+    }
+
     #[tokio::test]
     async fn includes_files_in_place() {
         let files = [
