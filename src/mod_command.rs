@@ -274,7 +274,16 @@ struct Edge {
     cycle: bool,
 }
 
-/// A module of the result, with the dependencies to show under it.
+impl Edge {
+    /// A dependency whose own dependencies are shown under it.
+    const EXPANDED: Edge = Edge {
+        expanded: true,
+        indirect: false,
+        cycle: false,
+    };
+}
+
+/// A module that a search of the graph found, with the dependencies that it found from it.
 #[derive(Clone, Debug, Default)]
 struct ResultNode {
     /// The module is one that the user asked for the paths to.
@@ -292,40 +301,82 @@ impl ResultNode {
         self.children.insert((key, edge));
     }
 
-    fn add_cycle(&mut self, key: ModuleKey) {
-        let edge = Edge {
-            expanded: false,
-            indirect: false,
-            cycle: true,
-        };
-        self.children.insert((key, edge));
+    /// The children in the order of their keys, each one once.
+    fn by_key(&self) -> Vec<(&ModuleKey, Edge)> {
+        let mut children = self.children.iter().collect::<Vec<_>>();
+        children.sort_by_key(|(key, _)| key);
+        children.dedup_by_key(|(key, _)| key);
+        children
+            .into_iter()
+            .map(|(key, edge)| (key, *edge))
+            .collect()
+    }
+}
+
+/// A module where the result shows it: under a module that depends on it, or at the top for
+/// the root module.
+///
+/// The result shows a module under each module that depends on it, so that it is a tree of
+/// these. What is under a module depends on where the module is: a dependency is a cycle only
+/// under the modules that lead to it. The tree has no cycle, as each occurrence owns those
+/// under it.
+#[derive(Clone, Debug)]
+struct Occurrence<'k> {
+    key: &'k ModuleKey,
+    /// How the module above depends on this one.
+    edge: Edge,
+    /// The module is one that the user asked for the paths to.
+    target: bool,
+    children: Vec<Occurrence<'k>>,
+}
+
+impl<'k> Occurrence<'k> {
+    fn new(key: &'k ModuleKey, edge: Edge, target: bool) -> Self {
+        Self {
+            key,
+            edge,
+            target,
+            children: Vec::new(),
+        }
     }
 
-    /// The children in the order of their keys, each one once.
-    fn by_key(&self) -> Vec<(ModuleKey, Edge)> {
-        let mut children = self.children.iter().cloned().collect::<Vec<_>>();
-        children.sort_by(|(a, _), (b, _)| a.cmp(b));
-        children.dedup_by(|(a, _), (b, _)| a == b);
-        children
+    /// Shows `child` under this module, unless the module of `child` is under it already by
+    /// the same kind of dependency.
+    fn add(&mut self, child: Occurrence<'k>) {
+        let shown = |shown: &Occurrence<'_>| shown.key == child.key && shown.edge == child.edge;
+        if !self.children.iter().any(shown) {
+            self.children.push(child);
+        }
     }
 
     /// The children in the order that Bazel shows them: cycles, then modules that are expanded
     /// elsewhere, then direct before indirect dependencies.
-    fn by_edge_type(&self) -> Vec<(ModuleKey, Edge)> {
-        let mut children = self.children.iter().cloned().collect::<Vec<_>>();
-        children.sort_by_key(|(key, edge)| {
-            (
-                Reverse(edge.cycle),
-                edge.expanded,
-                edge.indirect,
-                key.clone(),
-            )
+    fn children_by_edge_type(&self) -> Vec<&Occurrence<'k>> {
+        let mut children = self.children.iter().collect::<Vec<_>>();
+        children.sort_by_key(|&child| {
+            let edge = child.edge;
+            (Reverse(edge.cycle), edge.expanded, edge.indirect, child.key)
         });
         children
     }
-}
 
-type ResultGraph = BTreeMap<ModuleKey, ResultNode>;
+    /// Calls `visit` with this occurrence, and with each one under it.
+    fn for_each<'t>(&'t self, visit: &mut impl FnMut(&'t Occurrence<'k>)) {
+        visit(self);
+        for child in &self.children {
+            child.for_each(visit);
+        }
+    }
+
+    /// The modules that the tree shows.
+    fn modules(&self) -> BTreeSet<&'k ModuleKey> {
+        let mut modules = BTreeSet::new();
+        self.for_each(&mut |occurrence| {
+            modules.insert(occurrence.key);
+        });
+        modules
+    }
+}
 
 /// The repositories that the modules of a result import from each extension, with the modules
 /// that import each one.
@@ -639,7 +690,7 @@ impl<'a> Executor<'a> {
 
     /// The graph from `from`, with each module's dependencies under its first occurrence in a
     /// breadth-first search.
-    fn expand_and_prune(&self, from: &[ModuleKey]) -> ResultGraph {
+    fn expand_and_prune(&self, from: &[ModuleKey]) -> Option<Occurrence<'_>> {
         let root_deps = self.all_deps(&ModuleKey::ROOT);
         // Starting from the root module is starting from each module it depends on.
         let mut pinned = from
@@ -683,7 +734,7 @@ impl<'a> Executor<'a> {
         from: &[ModuleKey],
         targets: &BTreeSet<ModuleKey>,
         single_path: bool,
-    ) -> ResultGraph {
+    ) -> Option<Occurrence<'_>> {
         let mut parents = HashMap::<ModuleKey, Option<ModuleKey>>::new();
         for key in from.iter().filter(|key| self.shown(key)) {
             parents.insert(key.clone(), Some(ModuleKey::ROOT));
@@ -834,116 +885,143 @@ impl fmt::Display for Explanation {
     }
 }
 
-/// Cuts a result at the depth that was asked for, and marks its cycles.
-struct Pruner<'a> {
+/// Makes the tree to show of what a search of the graph found: cuts it at the depth that was
+/// asked for, and marks its cycles.
+///
+/// A module that the search found from several modules is under each of them in the tree, and
+/// what is under it is worked out in each place: which of its dependencies are cycles depends
+/// on the modules that lead to it. Bazel 9.3.3 keeps one answer for all of the places, mixed
+/// from its visits to each. That shows a dependency twice, and as a cycle where it isn't one,
+/// and it has no end as JSON, which overflows Bazel's stack.
+struct Pruner<'a, 'f> {
     executor: &'a Executor<'a>,
-    old: &'a HashMap<ModuleKey, ResultNode>,
+    found: &'f HashMap<ModuleKey, ResultNode>,
     /// The modules to keep the paths to, however deep they are.
-    targets: Option<&'a BTreeSet<ModuleKey>>,
-    result: HashMap<ModuleKey, ResultNode>,
+    targets: Option<&'f BTreeSet<ModuleKey>>,
     /// The modules from the root module to the one being visited.
-    stack: HashSet<ModuleKey>,
+    stack: HashSet<&'f ModuleKey>,
 }
 
-impl<'a> Pruner<'a> {
+impl<'a, 'f> Pruner<'a, 'f> {
     fn new(
         executor: &'a Executor<'a>,
-        old: &'a HashMap<ModuleKey, ResultNode>,
-        targets: Option<&'a BTreeSet<ModuleKey>>,
+        found: &'f HashMap<ModuleKey, ResultNode>,
+        targets: Option<&'f BTreeSet<ModuleKey>>,
     ) -> Self {
         Self {
             executor,
-            old,
+            found,
             targets,
-            result: HashMap::new(),
             stack: HashSet::new(),
         }
     }
 
-    fn prune(mut self) -> ResultGraph {
-        let Some(root) = self.old.get(&ModuleKey::ROOT) else {
-            return ResultGraph::new();
-        };
-        self.result.insert(ModuleKey::ROOT, ResultNode::default());
-        self.stack.insert(ModuleKey::ROOT);
-        for (child, edge) in root.by_key() {
-            let node = self.result.get_mut(&ModuleKey::ROOT).expect("the root");
-            node.add(child.clone(), true, edge.indirect);
-            self.visit_visible(&child, 1, &ModuleKey::ROOT, true);
+    /// The tree, or `None` if the search found nothing.
+    fn prune(mut self) -> Option<Occurrence<'a>> {
+        let (root, node) = self.found.get_key_value(&ModuleKey::ROOT)?;
+        self.stack.insert(root);
+        // Like Bazel, the root module isn't marked as a target.
+        let mut tree = Occurrence::new(self.key(root), Edge::EXPANDED, false);
+        for (child, edge) in node.by_key() {
+            let edge = Edge {
+                indirect: edge.indirect,
+                ..Edge::EXPANDED
+            };
+            tree.add(self.visible(child, 1, edge));
         }
-        self.result.into_iter().collect()
+        Some(tree)
     }
 
-    fn visit_visible(&mut self, key: &ModuleKey, depth: i64, parent: &ModuleKey, expanded: bool) {
-        let old = self.old;
-        let Some(old_node) = old.get(key) else {
-            return;
+    /// The key `key` for as long as the modules are known, which is longer than what the
+    /// search found.
+    fn key(&self, key: &ModuleKey) -> &'a ModuleKey {
+        let (key, _) = self
+            .executor
+            .nodes
+            .get_key_value(key)
+            .expect("a search finds modules of the graph");
+        key
+    }
+
+    fn is_target(&self, key: &ModuleKey) -> bool {
+        self.found.get(key).is_some_and(|node| node.target)
+    }
+
+    /// The module `key` under a module that depends on it, and that it leads to.
+    fn cycle(&self, key: &ModuleKey) -> Occurrence<'a> {
+        let edge = Edge {
+            expanded: false,
+            indirect: false,
+            cycle: true,
         };
-        self.stack.insert(key.clone());
-        self.result.entry(key.clone()).or_default().target = old_node.target;
-        if depth > 1
-            && let Some(parent) = self.result.get_mut(parent)
-        {
-            parent.add(key.clone(), expanded, false);
-        }
-        if expanded {
-            for (child, edge) in old_node.by_key() {
-                if self.stack.contains(&child) {
-                    if self.executor.cycles()
-                        && let Some(node) = self.result.get_mut(key)
-                    {
-                        node.add_cycle(child);
-                    }
-                } else if depth < self.executor.depth {
-                    self.visit_visible(&child, depth + 1, key, edge.expanded);
-                } else if self.targets.is_some() {
-                    self.visit_detached(&child, key, key, edge.expanded);
+        Occurrence::new(self.key(key), edge, self.is_target(key))
+    }
+
+    /// The module `key` where it is shown at the depth `depth`, with what is shown under it
+    /// there.
+    fn visible(&mut self, key: &'f ModuleKey, depth: i64, edge: Edge) -> Occurrence<'a> {
+        let mut occurrence = Occurrence::new(self.key(key), edge, self.is_target(key));
+        let Some(node) = self.found.get(key).filter(|_| edge.expanded) else {
+            return occurrence;
+        };
+        self.stack.insert(key);
+        for (child, child_edge) in node.by_key() {
+            if self.stack.contains(child) {
+                if self.executor.cycles() {
+                    occurrence.add(self.cycle(child));
                 }
+            } else if depth < self.executor.depth {
+                let edge = Edge {
+                    expanded: child_edge.expanded,
+                    ..Edge::EXPANDED
+                };
+                occurrence.add(self.visible(child, depth + 1, edge));
+            } else if let Some(targets) = self.targets {
+                self.detached(child, child_edge.expanded, false, targets, &mut occurrence);
             }
         }
         self.stack.remove(key);
+        occurrence
     }
 
     /// Visits a module that is too deep to show. It is shown anyway if it is a target or
-    /// depends on one, under the last module that was shown.
-    fn visit_detached(
+    /// depends on one, under `shown`: the last module that is shown of those that lead to it.
+    /// `skipped` is whether a module between the two isn't shown.
+    fn detached(
         &mut self,
-        key: &ModuleKey,
-        parent: &ModuleKey,
-        last_visible: &ModuleKey,
+        key: &'f ModuleKey,
         expanded: bool,
+        skipped: bool,
+        targets: &BTreeSet<ModuleKey>,
+        shown: &mut Occurrence<'a>,
     ) {
-        let old = self.old;
-        let Some(old_node) = old.get(key) else {
+        let Some(node) = self.found.get(key) else {
             return;
         };
-        self.stack.insert(key.clone());
-        let targets = self.targets.expect("targets");
-        let target_parent = old_node
+        self.stack.insert(key);
+        let target_parent = node
             .children
             .iter()
             .any(|(child, _)| !self.stack.contains(child) && targets.contains(child));
-        let visible = old_node.target || target_parent;
-        if visible {
-            if let Some(node) = self.result.get_mut(last_visible) {
-                node.add(key.clone(), expanded, last_visible != parent);
-            }
-            let node = ResultNode {
-                target: old_node.target,
-                ..ResultNode::default()
+        if node.target || target_parent {
+            let edge = Edge {
+                expanded,
+                indirect: skipped,
+                cycle: false,
             };
-            self.result.insert(key.clone(), node);
-        }
-        let last_visible = if visible { key } else { last_visible };
-        if expanded {
-            for (child, edge) in old_node.by_key() {
-                if !self.stack.contains(&child) {
-                    self.visit_detached(&child, key, last_visible, edge.expanded);
-                } else if visible
-                    && self.executor.cycles()
-                    && let Some(node) = self.result.get_mut(key)
-                {
-                    node.add_cycle(child);
+            let mut occurrence = Occurrence::new(self.key(key), edge, node.target);
+            for (child, child_edge) in node.by_key().into_iter().filter(|_| expanded) {
+                if !self.stack.contains(child) {
+                    self.detached(child, child_edge.expanded, false, targets, &mut occurrence);
+                } else if self.executor.cycles() {
+                    occurrence.add(self.cycle(child));
+                }
+            }
+            shown.add(occurrence);
+        } else if expanded {
+            for (child, child_edge) in node.by_key() {
+                if !self.stack.contains(child) {
+                    self.detached(child, child_edge.expanded, true, targets, shown);
                 }
             }
         }
@@ -982,7 +1060,6 @@ const UTF8: Drawing = Drawing {
 /// Draws a result as a tree, like Bazel's `--output=text`.
 struct TextFormatter<'a> {
     executor: &'a Executor<'a>,
-    result: &'a ResultGraph,
     imports: ExtensionImports,
     drawing: &'static Drawing,
     out: String,
@@ -990,8 +1067,6 @@ struct TextFormatter<'a> {
     /// child of its parent.
     last_child: Vec<bool>,
     seen_extensions: HashSet<ExtensionId>,
-    /// The modules from the root module to the one being printed.
-    stack: HashSet<ModuleKey>,
 }
 
 /// The extensions from which the module `key` imports repositories, with the repositories.
@@ -1013,11 +1088,10 @@ fn extensions_used<'i>(
 }
 
 impl<'a> TextFormatter<'a> {
-    fn format(executor: &'a Executor<'a>, result: &'a ResultGraph) -> String {
+    fn format(executor: &'a Executor<'a>, tree: &Occurrence<'_>) -> String {
         let mut formatter = Self {
             executor,
-            result,
-            imports: executor.extension_imports(result.keys()),
+            imports: executor.extension_imports(tree.modules()),
             drawing: match executor.args.charset {
                 Charset::Utf8 => &UTF8,
                 Charset::Ascii => &ASCII,
@@ -1025,14 +1099,8 @@ impl<'a> TextFormatter<'a> {
             out: String::new(),
             last_child: Vec::new(),
             seen_extensions: HashSet::new(),
-            stack: HashSet::new(),
         };
-        let edge = Edge {
-            expanded: true,
-            indirect: false,
-            cycle: false,
-        };
-        formatter.module(&ModuleKey::ROOT, None, edge);
+        formatter.module(tree, None);
         formatter.out.push('\n');
         formatter.out
     }
@@ -1071,11 +1139,10 @@ impl<'a> TextFormatter<'a> {
         }
     }
 
-    fn module(&mut self, key: &ModuleKey, parent: Option<&ModuleKey>, edge: Edge) {
+    fn module(&mut self, occurrence: &Occurrence<'_>, parent: Option<&ModuleKey>) {
+        let (key, edge) = (occurrence.key, occurrence.edge);
         self.tree(edge.indirect);
-        let added = self.stack.insert(key.clone());
         let executor = self.executor;
-        let node = self.result.get(key).cloned().unwrap_or_default();
         if key.is_root() {
             let root = &executor.nodes[key];
             let _ = write!(
@@ -1088,12 +1155,11 @@ impl<'a> TextFormatter<'a> {
             let _ = write!(self.out, "{key} ");
         }
 
-        let cycle = edge.cycle || !added;
-        if cycle {
+        if edge.cycle {
             self.out.push_str("(cycle) ");
         } else if !edge.expanded {
             self.out.push_str("(*) ");
-        } else if node.target {
+        } else if occurrence.target {
             self.out.push_str("# ");
         }
         if !executor.args.verbose && !executor.is_used(key) {
@@ -1106,7 +1172,7 @@ impl<'a> TextFormatter<'a> {
         }
         self.out.push('\n');
 
-        if edge.expanded && !cycle {
+        if edge.expanded && !edge.cycle {
             let extensions = match executor.args.extension_info {
                 ExtensionInfo::Hidden => Vec::new(),
                 _ => extensions_used(&self.imports, key)
@@ -1117,7 +1183,7 @@ impl<'a> TextFormatter<'a> {
                     })
                     .collect(),
             };
-            let children = node.by_edge_type();
+            let children = occurrence.children_by_edge_type();
             let total = extensions.len() + children.len();
             let mut index = 0;
             for (id, repos) in &extensions {
@@ -1127,15 +1193,12 @@ impl<'a> TextFormatter<'a> {
                 self.extension(id, &repos);
                 self.last_child.pop();
             }
-            for (child, edge) in children {
+            for child in children {
                 index += 1;
                 self.last_child.push(index == total);
-                self.module(&child, Some(key), edge);
+                self.module(child, Some(key));
                 self.last_child.pop();
             }
-        }
-        if added {
-            self.stack.remove(key);
         }
     }
 }
@@ -1199,20 +1262,18 @@ impl Json {
 /// Writes a result like Bazel's `--output=json`.
 struct JsonFormatter<'a> {
     executor: &'a Executor<'a>,
-    result: &'a ResultGraph,
     imports: ExtensionImports,
     seen_extensions: HashSet<ExtensionId>,
 }
 
 impl<'a> JsonFormatter<'a> {
-    fn format(executor: &'a Executor<'a>, result: &'a ResultGraph) -> String {
+    fn format(executor: &'a Executor<'a>, tree: &Occurrence<'_>) -> String {
         let mut formatter = Self {
             executor,
-            result,
-            imports: executor.extension_imports(result.keys()),
+            imports: executor.extension_imports(tree.modules()),
             seen_extensions: HashSet::new(),
         };
-        let mut root = formatter.module(&ModuleKey::ROOT, None, true, false);
+        let mut root = formatter.module(tree, None);
         root.push(("root", Json::Bool(true)));
         let mut out = String::new();
         Json::Object(root).write(&mut out, 0);
@@ -1222,11 +1283,10 @@ impl<'a> JsonFormatter<'a> {
 
     fn module(
         &mut self,
-        key: &ModuleKey,
+        occurrence: &Occurrence<'_>,
         parent: Option<&ModuleKey>,
-        expanded: bool,
-        indirect: bool,
     ) -> Vec<(&'static str, Json)> {
+        let (key, edge) = (occurrence.key, occurrence.edge);
         let executor = self.executor;
         let inspected = &executor.nodes[key];
         let mut json = vec![
@@ -1247,7 +1307,7 @@ impl<'a> JsonFormatter<'a> {
             json.push(("apparentName", Json::string(apparent_name)));
         }
 
-        if let (false, true, Some(parent)) = (indirect, executor.args.verbose, parent)
+        if let (false, true, Some(parent)) = (edge.indirect, executor.args.verbose, parent)
             && let Some(explanation) = executor.explanation(key, parent)
         {
             let changed = Json::string(&explanation.changed_version);
@@ -1267,22 +1327,20 @@ impl<'a> JsonFormatter<'a> {
                 json.push(("resolvedRequestedBy", Json::Array(requested_by)));
             }
         }
-        if !expanded {
+        if !edge.expanded {
             json.push(("unexpanded", Json::Bool(true)));
             return json;
         }
 
         let (mut deps, mut indirect_deps, mut cycles) = (Vec::new(), Vec::new(), Vec::new());
-        let node = self.result.get(key).cloned().unwrap_or_default();
-        for (child, edge) in node.by_edge_type() {
-            if edge.cycle {
-                cycles.push(Json::Object(self.module(&child, Some(key), false, false)));
-            } else if edge.indirect {
-                let module = self.module(&child, Some(key), edge.expanded, true);
-                indirect_deps.push(Json::Object(module));
+        for child in occurrence.children_by_edge_type() {
+            let module = Json::Object(self.module(child, Some(key)));
+            if child.edge.cycle {
+                cycles.push(module);
+            } else if child.edge.indirect {
+                indirect_deps.push(module);
             } else {
-                let module = self.module(&child, Some(key), edge.expanded, false);
-                deps.push(Json::Object(module));
+                deps.push(module);
             }
         }
         json.push(("dependencies", Json::Array(deps)));
@@ -1311,34 +1369,49 @@ impl<'a> JsonFormatter<'a> {
 }
 
 /// Writes a result as a Graphviz graph, like Bazel's `--output=graph`.
-fn format_graphviz(executor: &Executor<'_>, result: &ResultGraph) -> String {
+fn format_graphviz(executor: &Executor<'_>, tree: &Occurrence<'_>) -> String {
     let id = |key: &ModuleKey| format!("\"{key}\"");
-    let imports = executor.extension_imports(result.keys());
+    // The graph that the tree is of: the modules that are under each module, wherever it is
+    // shown, with whether each is an indirect dependency in every such place.
+    let mut dependencies = BTreeMap::<&ModuleKey, BTreeMap<&ModuleKey, bool>>::new();
+    let mut targets = HashSet::new();
+    tree.for_each(&mut |occurrence| {
+        if occurrence.target {
+            targets.insert(occurrence.key);
+        }
+        let children = dependencies.entry(occurrence.key).or_default();
+        for child in &occurrence.children {
+            let indirect = children.entry(child.key).or_insert(true);
+            *indirect &= child.edge.indirect;
+        }
+    });
+
+    let imports = executor.extension_imports(dependencies.keys().copied());
     let info = executor.args.extension_info;
     let mut out = String::from("digraph mygraph {\n  node [ shape=box ]\n  edge [ fontsize=8 ]\n");
-    let mut seen = HashSet::from([ModuleKey::ROOT]);
+    let mut seen = HashSet::from([tree.key]);
     let mut seen_extensions = HashSet::new();
-    let mut queue = VecDeque::from([ModuleKey::ROOT]);
+    let mut queue = VecDeque::from([tree.key]);
     while let Some(key) = queue.pop_front() {
-        let node = result.get(&key).cloned().unwrap_or_default();
-        let inspected = &executor.nodes[&key];
-        let used = executor.is_used(&key);
+        let inspected = &executor.nodes[key];
+        let used = executor.is_used(key);
+        let target = targets.contains(key);
         if key.is_root() {
             let _ = writeln!(
                 out,
                 "  \"<root>\" [ label=\"<root> ({}@{})\" ]",
                 inspected.name, inspected.version
             );
-        } else if node.target || !used {
-            let shape = if node.target { "diamond" } else { "box" };
+        } else if target || !used {
+            let shape = if target { "diamond" } else { "box" };
             let style = if used { "solid" } else { "dotted" };
-            let _ = writeln!(out, "  {} [ shape={shape} style={style} ]", id(&key));
+            let _ = writeln!(out, "  {} [ shape={shape} style={style} ]", id(key));
         }
 
         if info != ExtensionInfo::Hidden {
-            for (extension, repos) in extensions_used(&imports, &key) {
+            for (extension, repos) in extensions_used(&imports, key) {
                 if info == ExtensionInfo::Usages {
-                    let _ = writeln!(out, "  {} -> \"{extension}\"", id(&key));
+                    let _ = writeln!(out, "  {} -> \"{extension}\"", id(key));
                     continue;
                 }
                 if seen_extensions.insert(extension.clone()) {
@@ -1352,23 +1425,23 @@ fn format_graphviz(executor: &Executor<'_>, result: &ResultGraph) -> String {
                     out.push_str("  }\n");
                 }
                 for repo in repos {
-                    let _ = writeln!(out, "  {} -> \"{extension}%{repo}\"", id(&key));
+                    let _ = writeln!(out, "  {} -> \"{extension}%{repo}\"", id(key));
                 }
             }
         }
-        for (child, edge) in node.by_key() {
-            let attributes = if edge.indirect {
+        for (&child, &indirect) in &dependencies[key] {
+            let attributes = if indirect {
                 "style=dashed".to_owned()
             } else {
                 let explanation = executor
-                    .explanation(&child, &key)
+                    .explanation(child, key)
                     .filter(|_| executor.args.verbose);
                 explanation.map_or(String::new(), |explanation| {
                     format!("label={}", explanation.reason.label())
                 })
             };
-            let _ = writeln!(out, "  {} -> {} [ {attributes} ]", id(&key), id(&child));
-            if seen.insert(child.clone()) {
+            let _ = writeln!(out, "  {} -> {} [ {attributes} ]", id(key), id(child));
+            if seen.insert(child) {
                 queue.push_back(child);
             }
         }
@@ -1377,11 +1450,11 @@ fn format_graphviz(executor: &Executor<'_>, result: &ResultGraph) -> String {
     out
 }
 
-fn format(executor: &Executor<'_>, result: &ResultGraph) -> String {
+fn format(executor: &Executor<'_>, tree: &Occurrence<'_>) -> String {
     match executor.args.output {
-        ModOutput::Json => JsonFormatter::format(executor, result),
-        ModOutput::Graph => format_graphviz(executor, result),
-        _ => TextFormatter::format(executor, result),
+        ModOutput::Json => JsonFormatter::format(executor, tree),
+        ModOutput::Graph => format_graphviz(executor, tree),
+        _ => TextFormatter::format(executor, tree),
     }
 }
 
@@ -1629,7 +1702,7 @@ async fn execute(graph: &ModuleGraph, args: &ModArgs) -> Result<String, ModError
     }
     let from = executor.resolve_list("--from", &args.from, base)?;
 
-    let result = match subcommand {
+    let tree = match subcommand {
         Subcommand::ShowRepo => return show_repo(&executor, base, rest).await,
         Subcommand::Graph => executor.expand_and_prune(&from),
         Subcommand::Deps => {
@@ -1642,14 +1715,13 @@ async fn execute(graph: &ModuleGraph, args: &ModArgs) -> Result<String, ModError
             }
             let targets = targets.into_iter().collect::<BTreeSet<_>>();
             let single_path = subcommand == Subcommand::Path;
-            let result = executor.expand_paths(&from, &targets, single_path);
-            if result.is_empty() {
-                return Ok("No path found to the specified target modules.\n".to_owned());
-            }
-            result
+            executor.expand_paths(&from, &targets, single_path)
         }
     };
-    Ok(format(&executor, &result))
+    match tree {
+        Some(tree) => Ok(format(&executor, &tree)),
+        None => Ok("No path found to the specified target modules.\n".to_owned()),
+    }
 }
 
 /// Runs `mod` in the workspace of the current directory, and writes what it finds to `out`.
@@ -2173,6 +2245,223 @@ http_archive(
             output(&graph, &["deps", "@c", "--base_module=b", "--depth=1"]).await,
             "<root> (root@1.0)\n└╌╌╌c@2.0 \n\n"
         );
+    }
+
+    /// Two modules that depend on each other, and that the root module depends on.
+    async fn mutual() -> ModuleGraph {
+        resolve_ok(
+            &("module(name = 'root', version = '1.0')\n".to_owned()
+                + &dep("a", "1.0")
+                + &dep("b", "1.0")),
+            [
+                ("a@1.0", dep("b", "1.0").as_str()),
+                ("b@1.0", &dep("a", "1.0")),
+            ],
+        )
+        .await
+    }
+
+    /// Like [`mutual`], but the root module depends on `b` through `m` alone.
+    async fn mutual_below() -> ModuleGraph {
+        resolve_ok(
+            &("module(name = 'root', version = '1.0')\n".to_owned()
+                + &dep("a", "1.0")
+                + &dep("m", "1.0")),
+            [
+                ("a@1.0", dep("b", "1.0").as_str()),
+                ("b@1.0", &dep("a", "1.0")),
+                ("m@1.0", &dep("b", "1.0")),
+            ],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn cycles_are_worked_out_where_a_module_is_shown() {
+        let graph = mutual().await;
+        // Each of the two modules is under the other, where the other is a cycle. Bazel 9.3.3
+        // also has `b (cycle)` under the first `a`, and each of the cycles twice.
+        let paths = "<root> (root@1.0)\n\
+                     ├───a@1.0 # \n\
+                     │   └───b@1.0 # \n\
+                     │       └───a@1.0 (cycle) \n\
+                     └───b@1.0 # \n\
+                     \u{20}   └───a@1.0 # \n\
+                     \u{20}       └───b@1.0 (cycle) \n\
+                     \n";
+        assert_eq!(output(&graph, &["all_paths", "a", "b"]).await, paths);
+        // A module that is too deep is shown if it is a target, as these are.
+        assert_eq!(output(&graph, &["explain", "a", "b"]).await, paths);
+        assert_eq!(
+            output(&graph, &["all_paths", "a", "b", "--nocycles"]).await,
+            "<root> (root@1.0)\n\
+             ├───a@1.0 # \n\
+             │   └───b@1.0 # \n\
+             └───b@1.0 # \n\
+             \u{20}   └───a@1.0 # \n\
+             \n"
+        );
+        // A graph has each dependency once, wherever the modules are shown.
+        assert_eq!(
+            output(&graph, &["all_paths", "a", "b", "--output=graph"]).await,
+            r#"digraph mygraph {
+  node [ shape=box ]
+  edge [ fontsize=8 ]
+  "<root>" [ label="<root> (root@1.0)" ]
+  "<root>" -> "a@1.0" [  ]
+  "<root>" -> "b@1.0" [  ]
+  "a@1.0" [ shape=diamond style=solid ]
+  "a@1.0" -> "b@1.0" [  ]
+  "b@1.0" [ shape=diamond style=solid ]
+  "b@1.0" -> "a@1.0" [  ]
+}
+"#
+        );
+
+        // `b` leads to nothing above the first `a`, under which Bazel 9.3.3 has only
+        // `b (cycle)`: what it found under the `a` that is below `b`.
+        let graph = mutual_below().await;
+        assert_eq!(
+            output(&graph, &["explain", "a", "b"]).await,
+            "<root> (root@1.0)\n\
+             ├───a@1.0 # \n\
+             │   └───b@1.0 # \n\
+             │       └───a@1.0 (cycle) \n\
+             └───m@1.0 \n\
+             \u{20}   └───b@1.0 # \n\
+             \u{20}       └───a@1.0 # \n\
+             \u{20}           └───b@1.0 (cycle) \n\
+             \n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cyclic_paths_end_as_json() {
+        // Bazel 9.3.3 overflows its stack on this.
+        let graph = mutual().await;
+        let module = |key: &str, rest: &str| {
+            let name = key.split('@').next().unwrap();
+            format!(
+                r#"{{"key": "{key}", "name": "{name}", "version": "1.0", "apparentName": "{name}", {rest}}}"#
+            )
+        };
+        let cycle = |key: &str| module(key, r#""unexpanded": true"#);
+        let expanded = |key: &str, dependencies: &str, cycles: &str| {
+            module(
+                key,
+                &format!(
+                    r#""dependencies": [{dependencies}], "indirectDependencies": [], "cycles": [{cycles}]"#
+                ),
+            )
+        };
+        let a = expanded("a@1.0", &expanded("b@1.0", "", &cycle("a@1.0")), "");
+        let b = expanded("b@1.0", &expanded("a@1.0", "", &cycle("b@1.0")), "");
+        let expected = format!(
+            r#"{{"key": "<root>", "name": "root", "version": "1.0", "apparentName": "root",
+                "dependencies": [{a}, {b}], "indirectDependencies": [], "cycles": [],
+                "root": true}}"#
+        );
+        let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+        for subcommand in ["all_paths", "explain"] {
+            let json = output(&graph, &[subcommand, "a", "b", "--output=json"]).await;
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(json, expected, "{subcommand}");
+        }
+    }
+
+    /// Checks that, in the JSON of a result, a module is a cycle exactly where it is under
+    /// itself, and that nothing is under a cycle. `above` are the modules that lead to `module`.
+    fn check_cycles(module: &serde_json::Value, above: &mut Vec<String>, cycles: bool) {
+        let key = module["key"].as_str().unwrap().to_owned();
+        if module["unexpanded"] == true {
+            assert_eq!(module.get("dependencies"), None, "{module}");
+            return;
+        }
+        above.push(key);
+        for kind in ["dependencies", "indirectDependencies"] {
+            for dependency in module[kind].as_array().unwrap() {
+                let key = dependency["key"].as_str().unwrap();
+                assert!(
+                    !above.iter().any(|above| above == key),
+                    "{above:?} -> {key}"
+                );
+                check_cycles(dependency, above, cycles);
+            }
+        }
+        let cyclic = module["cycles"].as_array().unwrap();
+        assert!(cycles || cyclic.is_empty(), "{above:?}: {cyclic:?}");
+        for cycle in cyclic {
+            let key = cycle["key"].as_str().unwrap();
+            assert!(above.iter().any(|above| above == key), "{above:?} -> {key}");
+            assert_eq!(cycle["unexpanded"], true, "{cycle}");
+            assert_eq!(cycle.get("dependencies"), None, "{cycle}");
+        }
+        // A module is under a module once for each kind of dependency.
+        let children = ["dependencies", "indirectDependencies", "cycles"]
+            .into_iter()
+            .flat_map(|kind| {
+                let children = module[kind].as_array().unwrap().iter();
+                children.map(move |child| (kind, child["key"].as_str().unwrap()))
+            })
+            .collect::<Vec<_>>();
+        let distinct = children.iter().collect::<HashSet<_>>();
+        assert_eq!(children.len(), distinct.len(), "{above:?}: {children:?}");
+        above.pop();
+    }
+
+    #[tokio::test]
+    async fn a_module_is_a_cycle_only_under_itself() {
+        // Every module depends on the built-in module, which depends on `tools_dep`.
+        let files = registry_files([
+            ("a@1.0", dep("b", "1.0").as_str()),
+            ("b@1.0", &(dep("a", "1.0") + &dep("c", "1.0"))),
+            ("c@1.0", &dep("a", "1.0")),
+            ("m@1.0", &dep("b", "1.0")),
+            ("tools_dep@1.0", &dep("c", "1.0")),
+        ]);
+        let root = "module(name = 'root', version = '1.0')\n".to_owned()
+            + &dep("a", "1.0")
+            + &dep("m", "1.0");
+        let tools = dep("tools_dep", "1.0");
+        let (graph, _) =
+            resolve_files_with_tools(&root, &tools, &files, Path::new("/ws"), &options()).await;
+        let graph = graph.unwrap();
+        for targets in [
+            &["a"][..],
+            &["a", "b"],
+            &["a", "b", "c"],
+            &["c", "m"],
+            &["bazel_tools", "c"],
+            &["bazel_tools", "tools_dep", "a"],
+        ] {
+            for subcommand in ["all_paths", "explain", "path", "deps"] {
+                for options in [
+                    &[][..],
+                    &["--nocycles"],
+                    &["--depth=2"],
+                    &["--include_builtin"],
+                    &["--include_builtin", "--depth=1"],
+                    &["--from=b,m"],
+                ] {
+                    let builtin = options.contains(&"--include_builtin");
+                    if !builtin && targets.contains(&"bazel_tools") {
+                        continue;
+                    }
+                    let args = [&[subcommand, "--output=json"], targets, options].concat();
+                    let json = output(&graph, &args).await;
+                    let Ok(json) = serde_json::from_str::<serde_json::Value>(&json) else {
+                        assert_eq!(json, "No path found to the specified target modules.\n");
+                        continue;
+                    };
+                    let cycles = !options.contains(&"--nocycles");
+                    check_cycles(&json, &mut Vec::new(), cycles);
+                    // The text has a line for each module of the JSON.
+                    let text = output(&graph, &[&args[..1], &args[2..]].concat()).await;
+                    let modules = json.to_string().matches("\"key\":").count();
+                    assert_eq!(text.lines().count(), modules + 1, "{args:?}\n{text}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

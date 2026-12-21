@@ -221,6 +221,68 @@ fn bazel_tools_is_the_module_that_razel_has_built_in() {
 }
 
 #[test]
+fn path_queries_end_on_modules_that_depend_on_each_other() {
+    let workspace = workspace();
+    let file = |path: &str, content: &str| workspace.child(path).write_str(content).unwrap();
+    file(
+        "MODULE.bazel",
+        "module(name = \"root\", version = \"0.1\")\n\
+         bazel_dep(name = \"p\", version = \"1.0\")\n\
+         bazel_dep(name = \"q\", version = \"1.0\")\n",
+    );
+    for (name, dep) in [("p", "q"), ("q", "p")] {
+        file(
+            &format!("registry/modules/{name}/1.0/MODULE.bazel"),
+            &format!(
+                "module(name = \"{name}\", version = \"1.0\")\n\
+                 bazel_dep(name = \"{dep}\", version = \"1.0\")\n"
+            ),
+        );
+    }
+
+    // Each of the two modules is a cycle only under itself.
+    razel_mod(&workspace)
+        .args(["all_paths", "p", "q"])
+        .assert()
+        .success()
+        .stdout(
+            "<root> (root@0.1)\n\
+             ├───p@1.0 # \n\
+             │   └───q@1.0 # \n\
+             │       └───p@1.0 (cycle) \n\
+             └───q@1.0 # \n\
+             \u{20}   └───p@1.0 # \n\
+             \u{20}       └───q@1.0 (cycle) \n\
+             \n",
+        );
+
+    // Bazel 9.3.3 overflows its stack on these, as razel did. The second is in every
+    // workspace: each module that the built-in module depends on depends on it in turn.
+    for args in [
+        &["all_paths", "p", "q"][..],
+        &["all_paths", "bazel_tools", "platforms", "--include_builtin"],
+        &["explain", "bazel_tools", "platforms", "--include_builtin"],
+    ] {
+        let output = razel_mod(&workspace)
+            .args(args)
+            .arg("--output=json")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.starts_with("{\n  \"key\": \"<root>\",\n")
+                && output.ends_with("  \"cycles\": [],\n  \"root\": true\n}\n"),
+            "{args:?}: {output}"
+        );
+        // A cycle is where a module is under itself, with nothing under it.
+        assert!(output.contains("\"cycles\": [\n"), "{args:?}: {output}");
+    }
+}
+
+#[test]
 fn file_registry_urls_have_their_paths_escaped() {
     // The registry is in a directory with a space in its name, in a workspace with one.
     let temp = workspace();
