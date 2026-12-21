@@ -3,6 +3,7 @@
 use super::module_file::{ExtensionUsage, ModuleFile, Override};
 use super::registry::{Registry, RegistryModuleFile};
 use super::{AttrValue, BAZEL_TOOLS, DepSpec, ModuleKey, RepoSpec, Version};
+use crate::bazel::label::{ApparentRepo, CanonicalLabel, CanonicalRepo};
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -90,10 +91,7 @@ pub(crate) fn overridden_dep(
 /// Identifies a module extension: the `.bzl` file that defines it, and its name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtensionId {
-    /// The canonical name of the repository of the `.bzl` file.
-    pub repo: String,
-    pub package: String,
-    pub file: String,
+    pub bzl_file: CanonicalLabel<'static>,
     /// The name of the extension. For a repository rule that a module uses, it is the label of
     /// the rule's `.bzl` file as the module wrote it, a space, and the name of the rule.
     pub extension_name: String,
@@ -107,17 +105,13 @@ impl ExtensionId {
             Some((_, rule)) => rule,
             None => &self.extension_name,
         };
-        format!("{}+{name}", self.repo)
+        format!("{}+{name}", self.bzl_file.repo().as_str())
     }
 }
 
 impl fmt::Display for ExtensionId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "@@{}//{}:{}%{}",
-            self.repo, self.package, self.file, self.extension_name
-        )
+        write!(formatter, "{}%{}", self.bzl_file, self.extension_name)
     }
 }
 
@@ -166,7 +160,7 @@ impl RepoNames {
             let mapping = names.bazel_deps_mapping(module);
             let mut ids = Vec::new();
             for usage in &module.file.extension_usages {
-                let id = extension_id(module, usage, &mapping)?;
+                let id = extension_id(usage, &mapping)?;
                 if !names.extensions.contains_key(&id) {
                     let base = id.base_name();
                     let unique = std::iter::once(base.clone())
@@ -261,38 +255,30 @@ impl RepoNames {
     }
 }
 
-/// The extension that `module` uses with `usage`. `mapping` is of the module and the modules
-/// that it depends on, which are the repositories that may define the extension.
+/// The extension that a module uses with `usage`. `mapping` is of the module and the modules
+/// that it depends on, which are the repositories that the module has names for. A repository
+/// that the module names by its canonical name needs no such name.
 fn extension_id(
-    module: &Module,
     usage: &ExtensionUsage,
     mapping: &IndexMap<String, String>,
 ) -> anyhow::Result<ExtensionId> {
-    let invalid = || {
-        anyhow::anyhow!(
-            "invalid label for module extension found at {}",
-            usage.location
-        )
+    let canonical = |apparent: &ApparentRepo<'_>| {
+        let repo = mapping.get(apparent.as_str())?;
+        Some(CanonicalRepo::new(repo.clone()))
     };
-    let (repo, path) = if usage.is_innate() {
-        // The module's own `MODULE.bazel` file stands for the repository rules that it uses.
-        let own = module.key.canonical_repo_name(false);
-        let own = mapping.get(&module.file.repo_name).unwrap_or(&own);
-        let path = ExtensionUsage::INNATE_BZL_FILE.strip_prefix("//");
-        (own.clone(), path.ok_or_else(invalid)?)
-    } else {
-        let label = usage.bzl_file.strip_prefix('@').ok_or_else(invalid)?;
-        let (apparent, path) = label.split_once("//").ok_or_else(invalid)?;
-        let repo = mapping.get(apparent).ok_or_else(|| {
-            anyhow::anyhow!("{}: no repo visible as '@{apparent}' here", invalid())
+    let bzl_file = usage
+        .bzl_file
+        .clone()
+        .into_canonical(canonical)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid label for module extension found at {}: no repo visible as '{}' here",
+                usage.location,
+                usage.bzl_file.repo()
+            )
         })?;
-        (repo.clone(), path)
-    };
-    let (package, file) = path.split_once(':').ok_or_else(invalid)?;
     Ok(ExtensionId {
-        repo,
-        package: package.to_owned(),
-        file: file.to_owned(),
+        bzl_file,
         extension_name: usage.extension_name.clone(),
     })
 }
@@ -649,6 +635,60 @@ inject_repo(ext, c = "local")
             error.to_string(),
             "invalid label for module extension found at /ws/MODULE.bazel:1:1: no repo visible \
              as '@missing' here"
+        );
+    }
+
+    #[tokio::test]
+    async fn extensions_in_repositories_by_their_canonical_names_need_no_name() {
+        // The module has no name for the repository `rules+`: it calls it `rules`. Bazel 9.3.3
+        // takes a canonical name for one that the module has for a repository, so that it
+        // rejects this file with "no repo visible as '@rules+' here".
+        let root = eval_root(
+            r#"
+module(name = "root")
+bazel_dep(name = "rules", version = "1.0")
+ext = use_extension("@@rules+//:ext.bzl", "ext")
+use_repo(ext, "canonical")
+same = use_extension("@rules//:ext.bzl", "ext")
+use_repo(same, "apparent")
+unseen = use_extension("@@unseen+//pkg:ext.bzl", "ext")
+use_repo(unseen, "other")
+main = use_extension("@@//:ext.bzl", "ext")
+use_repo(main, "mine")
+"#,
+        )
+        .await
+        .unwrap();
+        let root = Arc::new(root);
+        let mapping = root_repo_mapping(&root).unwrap().unwrap();
+        assert_eq!(
+            pairs(&mapping)[..4],
+            [
+                // Both labels are of the same extension.
+                ("canonical", "rules++ext+canonical"),
+                ("apparent", "rules++ext+apparent"),
+                // A canonical name may be of a repository that the module doesn't see.
+                ("other", "unseen++ext+other"),
+                ("mine", "+ext+mine"),
+            ]
+        );
+
+        let root = module(ModuleKey::ROOT, (*root).clone());
+        let keys = [ModuleKey::ROOT, key("rules", "1.0")];
+        let names = RepoNames::new(&keys, [&root]).unwrap();
+        let ids = names
+            .extension_ids(&ModuleKey::ROOT)
+            .iter()
+            .map(ExtensionId::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "@@rules+//:ext.bzl%ext",
+                "@@rules+//:ext.bzl%ext",
+                "@@unseen+//pkg:ext.bzl%ext",
+                "@@//:ext.bzl%ext",
+            ]
         );
     }
 

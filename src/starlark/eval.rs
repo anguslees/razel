@@ -173,7 +173,8 @@ pub async fn eval_build(
     builder.finish(&rule_classes)
 }
 
-fn repository_path(package: &str, file: &str) -> String {
+/// The path, within its repository, of the file `file` of the package `package`.
+pub(crate) fn repository_path(package: &str, file: &str) -> String {
     if package.is_empty() {
         file.to_owned()
     } else {

@@ -8,7 +8,7 @@ use crate::bazel::bzlmod::module_file::{
 };
 use crate::bazel::bzlmod::repo_rules;
 use crate::bazel::bzlmod::{AttrValue, BAZEL_TOOLS, DepSpec, ModuleKey, RepoSpec, Version};
-use crate::bazel::label::{ApparentRepo, Label, Repo, parse_label};
+use crate::bazel::label::{ApparentLabel, ApparentRepo, Label, Repo, parse_label};
 use allocative::Allocative;
 use derive_more::Display;
 use indexmap::IndexMap;
@@ -94,7 +94,7 @@ struct State {
     execution_platforms: Vec<String>,
     usages: Vec<UsageBuilder>,
     overrides: IndexMap<String, Override>,
-    flag_aliases: IndexMap<String, String>,
+    flag_aliases: IndexMap<String, Label<'static>>,
     warnings: Vec<String>,
 }
 
@@ -127,43 +127,49 @@ impl State {
         }
     }
 
-    /// Writes a label as `@repo//package:name`, so that labels of the same file are equal. The
-    /// repository stays an apparent name. Like Bazel, the module's own repository gets the
-    /// module's name for it.
-    fn normalize_label(&self, raw: &str) -> starlark::Result<String> {
-        let own = self.own_repo_name();
-        let context = Label::new(Repo::Apparent(ApparentRepo::new(own)), "", "");
+    /// The label that the module writes as `raw`. A label without a repository is in the
+    /// module's own repository, by the name that the module has for it. Like in Bazel, that
+    /// makes the labels that a module usually writes for a file equal.
+    fn label(&self, raw: &str) -> starlark::Result<Label<'static>> {
+        let own = ApparentRepo::new(self.own_repo_name());
+        let context = ApparentLabel::new(own.clone(), "", "");
         let label = parse_label(raw, &context)
             .map_err(|err| error(format!("invalid label \"{raw}\": {err}")))?;
-        let repo = match label.repo() {
-            // `@//` is the main repository, which is the module's own only for the root module.
-            Repo::Apparent(repo) if repo.as_str().is_empty() && self.key.is_root() => own,
-            Repo::Apparent(repo) => repo.as_str(),
-            Repo::Canonical(repo) => repo.as_str(),
+        // The main repository is the module's own only for the root module.
+        let main = self.key.is_root()
+            && match label.repo() {
+                Repo::Apparent(repo) => repo.as_str().is_empty(),
+                Repo::Canonical(repo) => repo.is_main(),
+            };
+        let label = if main {
+            Label::new(Repo::Apparent(own), label.package, label.target)
+        } else {
+            label
         };
-        Ok(format!("@{repo}//{}:{}", label.package(), label.name()))
+        Ok(label.into_owned())
     }
 
     /// The usage of an extension by the directives that aren't ignored.
-    fn usage(&mut self, bzl_file: &str, extension_name: &str, location: &str) -> usize {
+    fn usage(&mut self, bzl_file: &Label<'static>, extension_name: &str, location: &str) -> usize {
         let existing = self.usages.iter().position(|builder| {
             !builder.detached
-                && builder.usage.bzl_file == bzl_file
+                && builder.usage.bzl_file == *bzl_file
                 && builder.usage.extension_name == extension_name
         });
-        existing.unwrap_or_else(|| self.new_usage(bzl_file, extension_name, location, false))
+        existing
+            .unwrap_or_else(|| self.new_usage(bzl_file.clone(), extension_name, location, false))
     }
 
     fn new_usage(
         &mut self,
-        bzl_file: &str,
+        bzl_file: Label<'static>,
         extension_name: &str,
         location: &str,
         detached: bool,
     ) -> usize {
         self.usages.push(UsageBuilder {
             usage: ExtensionUsage {
-                bzl_file: bzl_file.to_owned(),
+                bzl_file,
                 extension_name: extension_name.to_owned(),
                 tags: Vec::new(),
                 imports: IndexMap::new(),
@@ -345,9 +351,10 @@ impl ModuleContext {
                 if imported && !repo_override.must_exist {
                     anyhow::bail!(
                         "Cannot import repo '{overridden}' that has been injected into module \
-                         extension '{}' at {}. Please refer to @{overriding} directly.",
+                         extension '{}' at {}. Please refer to {} directly.",
                         usage.extension_name,
-                        repo_override.location
+                        repo_override.location,
+                        ApparentRepo::new(overriding.as_str())
                     );
                 }
             }
@@ -473,14 +480,21 @@ fn validate_bazel_compatibility(constraint: &str) -> Result<(), String> {
 /// Checks the labels of the patches of an override, which must be in the main repository.
 fn validate_patches(state: &State, patches: &[String]) -> starlark::Result<()> {
     for patch in patches {
-        let context = Label::new(Repo::Apparent(ApparentRepo::new("")), "", "");
+        let context = ApparentLabel::new(ApparentRepo::new(""), "", "");
         let label = parse_label(patch, &context)
             .map_err(|err| error(format!("invalid label \"{patch}\" in 'patches': {err}")))?;
-        let repo = label.repo_name();
-        if !repo.is_empty() && repo != state.own_repo_name() && repo != state.name {
+        let main = match label.repo() {
+            Repo::Canonical(repo) => repo.is_main(),
+            // The root module has its own repository, the main one, by these names.
+            Repo::Apparent(repo) => {
+                ["", state.own_repo_name(), state.name.as_str()].contains(&repo.as_str())
+            }
+        };
+        if !main {
             return Err(error(format!(
                 "invalid label in 'patches': only patches in the main repository can be applied, \
-                 not from '@{repo}'"
+                 not from '{}'",
+                label.repo()
             )));
         }
     }
@@ -619,7 +633,8 @@ impl<'v> StarlarkValue<'v> for RepoRuleProxy {
         // Like Bazel, each repository rule that a module uses is an extension of its own, which
         // the module's `MODULE.bazel` file stands for.
         let extension_name = format!("{} {}", self.bzl_file, self.rule_name);
-        let usage = state.usage(ExtensionUsage::INNATE_BZL_FILE, &extension_name, &location);
+        let bzl_file = state.label(ExtensionUsage::INNATE_BZL_FILE)?;
+        let usage = state.usage(&bzl_file, &extension_name, &location);
         state.usages[usage].usage.tags.push(Tag {
             name: "repo".to_owned(),
             attributes,
@@ -940,9 +955,9 @@ pub(crate) fn module_bazel(builder: &mut GlobalsBuilder) {
                  --experimental_isolated_extension_usages",
             ));
         }
-        let bzl_file = state.normalize_label(extension_bzl_file)?;
+        let bzl_file = state.label(extension_bzl_file)?;
         let usage = if state.ignore_dev_deps && dev_dependency {
-            state.new_usage(&bzl_file, extension_name, &location, true)
+            state.new_usage(bzl_file, extension_name, &location, true)
         } else {
             state.usage(&bzl_file, extension_name, &location)
         };
@@ -1195,7 +1210,7 @@ pub(crate) fn module_bazel(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<NoneType> {
         let context = ModuleContext::from_eval(eval, "flag_alias")?;
         let mut state = context.directive();
-        let label = state.normalize_label(starlark_flag)?;
+        let label = state.label(starlark_flag)?;
         state.flag_aliases.insert(name.to_owned(), label);
         Ok(NoneType)
     }

@@ -3,7 +3,7 @@
 //! See <https://bazel.build/rules/lib/globals/module>.
 
 use super::{DepSpec, ModuleKey, RepoSpec, Version};
-use crate::bazel::label::{MAIN_REPO_ROOT, parse_label};
+use crate::bazel::label::{Label, MAIN_REPO_ROOT, parse_label};
 use crate::bazel::package::{BoxFileStore, File, FileStore};
 use crate::starlark::globals::module::{MODULE_GLOBALS, ModuleContext};
 use anyhow::Context;
@@ -40,7 +40,7 @@ pub struct ModuleFile {
     pub extension_usages: Vec<ExtensionUsage>,
     /// Labels of Starlark flags, by the native flags that name them.
     #[allow(dead_code)] // for now
-    pub flag_aliases: IndexMap<String, String>,
+    pub flag_aliases: IndexMap<String, Label<'static>>,
     /// The overrides by the name of the module they override. Only the root module's are in
     /// effect.
     pub overrides: IndexMap<String, Override>,
@@ -51,10 +51,10 @@ pub struct ModuleFile {
 /// How a module uses a module extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtensionUsage {
-    /// The label of the `.bzl` file that defines the extension, as `@repo//package:name` with
-    /// a name that the repository has within the module. For a repository rule, it is
-    /// [`Self::INNATE_BZL_FILE`].
-    pub bzl_file: String,
+    /// The `.bzl` file that defines the extension. The module names its repository by a name
+    /// that the repository has within the module, or by its canonical name. For a repository
+    /// rule, the file is [`Self::INNATE_BZL_FILE`].
+    pub bzl_file: Label<'static>,
     /// The name of the extension. For a repository rule, it is the label of the rule's `.bzl`
     /// file as the module wrote it, a space, and the name of the rule.
     pub extension_name: String,
@@ -69,14 +69,10 @@ pub struct ExtensionUsage {
 }
 
 impl ExtensionUsage {
-    /// The `.bzl` file of the extension that stands for a repository rule that a module uses
-    /// with `use_repo_rule()`. It is in the module's own repository.
+    /// The label, as a module would write it, of the `.bzl` file of the extension that stands
+    /// for a repository rule that the module uses with `use_repo_rule()`: like Bazel, the
+    /// module's own `MODULE.bazel` file.
     pub const INNATE_BZL_FILE: &'static str = "//:MODULE.bazel";
-
-    /// Whether this is a use of a repository rule with `use_repo_rule()`.
-    pub fn is_innate(&self) -> bool {
-        self.extension_name.contains(' ')
-    }
 }
 
 /// A call of a tag of a module extension, or of a repository rule.
@@ -373,11 +369,10 @@ fn include_path(include: &Include) -> anyhow::Result<String> {
             "the name of the file to be included must not start with '.'",
         ));
     }
-    Ok(if label.package().is_empty() {
-        name.to_owned()
-    } else {
-        format!("{}/{name}", label.package())
-    })
+    Ok(crate::starlark::eval::repository_path(
+        label.package(),
+        name,
+    ))
 }
 
 async fn read(files: &BoxFileStore<'static>, path: &str) -> std::io::Result<String> {
@@ -545,6 +540,7 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::bazel::bzlmod::AttrValue;
+    use crate::bazel::label::{ApparentRepo, CanonicalRepo, Repo};
 
     fn version(version: &str) -> Version {
         Version::parse(version).unwrap()
@@ -559,6 +555,15 @@ mod tests {
 
     async fn error(content: &str) -> String {
         format!("{:#}", eval_root(content).await.unwrap_err())
+    }
+
+    /// The extensions that the module uses: the label of each one's `.bzl` file, and its name.
+    fn extensions(module: &ModuleFile) -> Vec<(String, &str)> {
+        module
+            .extension_usages
+            .iter()
+            .map(|usage| (usage.bzl_file.to_string(), usage.extension_name.as_str()))
+            .collect()
     }
 
     fn deps(module: &ModuleFile) -> Vec<(&str, String)> {
@@ -602,7 +607,7 @@ flag_alias(name = "copt", starlark_flag = "//flags:copt")
         assert_eq!(module.nodep_deps, [dep("abseil-cpp", "20250814.1")]);
         assert_eq!(module.toolchains, ["//:toolchain", "@rules_cc//cc:all"]);
         assert_eq!(module.execution_platforms, ["//:platform"]);
-        assert_eq!(module.flag_aliases["copt"], "@root//flags:copt");
+        assert_eq!(module.flag_aliases["copt"].to_string(), "@root//flags:copt");
         assert!(module.overrides.is_empty());
         assert!(module.warnings.is_empty());
     }
@@ -901,19 +906,15 @@ other = use_extension(":other.bzl", "own")
         .unwrap();
         let usages = &module.extension_usages;
         assert_eq!(
-            usages
-                .iter()
-                .map(|usage| (usage.bzl_file.as_str(), usage.extension_name.as_str()))
-                .collect::<Vec<_>>(),
+            extensions(&module),
             [
-                ("@rules//pkg:ext.bzl", "ext"),
+                ("@rules//pkg:ext.bzl".to_owned(), "ext"),
                 // The root module's own repository is the main repository.
-                ("@root//:own.bzl", "own"),
-                ("@root//:other.bzl", "own"),
+                ("@root//:own.bzl".to_owned(), "own"),
+                ("@root//:other.bzl".to_owned(), "own"),
             ]
         );
         let ext = &usages[0];
-        assert!(!ext.is_innate());
         assert_eq!(ext.location, "/ws/MODULE.bazel:4:7");
         assert_eq!(
             ext.tags
@@ -956,11 +957,91 @@ other = use_extension(":other.bzl", "own")
         .await
         .unwrap();
         assert_eq!(
-            dep.extension_usages
-                .iter()
-                .map(|usage| usage.bzl_file.as_str())
-                .collect::<Vec<_>>(),
-            ["@me//:a.bzl", "@//:a.bzl"]
+            extensions(&dep),
+            [
+                ("@me//:a.bzl".to_owned(), "a"),
+                ("@//:a.bzl".to_owned(), "a")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn extension_labels_keep_their_repositories() {
+        // A repository by its canonical name stays one: it isn't the repository that the module
+        // may have by that name.
+        let module = eval_root(
+            r#"
+module(name = "root")
+bazel_dep(name = "rules", version = "1")
+use_extension("@rules//:ext.bzl", "ext")
+use_extension("@@rules+//:ext.bzl", "ext")
+use_extension("@@rules//:ext.bzl", "ext")
+flag_alias(name = "copt", starlark_flag = "@@rules+//flags:copt")
+"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            extensions(&module),
+            [
+                ("@rules//:ext.bzl".to_owned(), "ext"),
+                ("@@rules+//:ext.bzl".to_owned(), "ext"),
+                ("@@rules//:ext.bzl".to_owned(), "ext"),
+            ]
+        );
+        let repos = module
+            .extension_usages
+            .iter()
+            .map(|usage| usage.bzl_file.repo().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            repos,
+            [
+                Repo::Apparent(ApparentRepo::new("rules")),
+                Repo::Canonical(CanonicalRepo::new("rules+")),
+                Repo::Canonical(CanonicalRepo::new("rules")),
+            ]
+        );
+        assert_eq!(
+            module.flag_aliases["copt"].to_string(),
+            "@@rules+//flags:copt"
+        );
+
+        // Every way that the root module writes the main repository is its own repository,
+        // so that the usages are one.
+        let module = eval_root(
+            r#"
+module(name = "root", repo_name = "me")
+a = use_extension("//pkg:ext.bzl", "ext")
+b = use_extension("@//pkg:ext.bzl", "ext")
+c = use_extension("@@//pkg:ext.bzl", "ext")
+d = use_extension("@me//pkg:ext.bzl", "ext")
+[proxy.tag() for proxy in [a, b, c, d]]
+"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            extensions(&module),
+            [("@me//pkg:ext.bzl".to_owned(), "ext")]
+        );
+        assert_eq!(module.extension_usages[0].tags.len(), 4);
+
+        // Only the root module's own repository is the main repository.
+        let key = ModuleKey::new("dep", version("1"));
+        let dep = eval_registry(
+            &key,
+            "module(name = 'dep', version = '1')
+use_extension('@@//:a.bzl', 'a')",
+        )
+        .await
+        .unwrap();
+        assert_eq!(extensions(&dep), [("@@//:a.bzl".to_owned(), "a")]);
+
+        let error = error("use_extension('@rules//pkg/:ext.bzl', 'ext')").await;
+        assert!(
+            error.contains("invalid label \"@rules//pkg/:ext.bzl\""),
+            "{error}"
         );
     }
 
@@ -1017,23 +1098,21 @@ unused = use_repo_rule("//:unused.bzl", "unused")
         .await
         .unwrap();
         let usages = &module.extension_usages;
+        // Each rule is an extension in the module's own `MODULE.bazel` file. The root module
+        // has no name here, so that its repository is the main one.
         assert_eq!(
-            usages
-                .iter()
-                .map(|usage| (usage.bzl_file.as_str(), usage.extension_name.as_str()))
-                .collect::<Vec<_>>(),
+            extensions(&module),
             [
                 (
-                    "//:MODULE.bazel",
+                    "@//:MODULE.bazel".to_owned(),
                     "@bazel_tools//tools/build_defs/repo:http.bzl http_archive"
                 ),
                 (
-                    "//:MODULE.bazel",
+                    "@//:MODULE.bazel".to_owned(),
                     "@bazel_tools//tools/build_defs/repo:http.bzl http_file"
                 ),
             ]
         );
-        assert!(usages.iter().all(ExtensionUsage::is_innate));
         assert_eq!(usages[0].imports.keys().collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(
             usages[1].imports.keys().collect::<Vec<_>>(),

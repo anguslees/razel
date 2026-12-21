@@ -13,6 +13,7 @@ use crate::bazel::InvocationOptions;
 use crate::bazel::bzlmod::graph::{ExtensionId, ModuleGraph, ModuleSource};
 use crate::bazel::bzlmod::module_file::{Override, validate_user_repo_name};
 use crate::bazel::bzlmod::{BAZEL_TOOLS, BAZEL_VERSION, ModuleKey, Version};
+use crate::bazel::label::{ApparentRepo, CanonicalRepo};
 use crate::workspace::Workspace;
 use clap::{ArgAction, Args, ValueEnum};
 use indexmap::{IndexMap, IndexSet};
@@ -336,9 +337,9 @@ enum ModuleArg {
     Specific(ModuleKey),
     AllVersions(String),
     /// `@NAME`: the module whose repository the base module calls `NAME`.
-    Apparent(String),
+    Apparent(ApparentRepo<'static>),
     /// `@@NAME`: the module whose repository has the canonical name `NAME`.
-    Canonical(String),
+    Canonical(CanonicalRepo<'static>),
 }
 
 fn valid_canonical_repo_name(name: &str) -> Result<(), String> {
@@ -363,11 +364,11 @@ impl ModuleArg {
         }
         if let Some(name) = arg.strip_prefix("@@") {
             valid_canonical_repo_name(name).map_err(invalid)?;
-            return Ok(Self::Canonical(name.to_owned()));
+            return Ok(Self::Canonical(CanonicalRepo::new(name.to_owned())));
         }
         if let Some(name) = arg.strip_prefix('@') {
             validate_user_repo_name(name).map_err(invalid)?;
-            return Ok(Self::Apparent(name.to_owned()));
+            return Ok(Self::Apparent(ApparentRepo::new(name.to_owned())));
         }
         let Some((name, version)) = arg.split_once('@') else {
             return Ok(Self::AllVersions(arg.to_owned()));
@@ -386,8 +387,8 @@ impl fmt::Display for ModuleArg {
         match self {
             Self::Specific(key) => key.fmt(formatter),
             Self::AllVersions(name) => formatter.write_str(name),
-            Self::Apparent(name) => write!(formatter, "@{name}"),
-            Self::Canonical(name) => write!(formatter, "@@{name}"),
+            Self::Apparent(repo) => repo.fmt(formatter),
+            Self::Canonical(repo) => repo.fmt(formatter),
         }
     }
 }
@@ -570,31 +571,32 @@ impl<'a> Executor<'a> {
                     (true, false) => Err(nonexistent(name)),
                 }
             }
-            ModuleArg::Apparent(name) => {
+            ModuleArg::Apparent(repo) => {
                 let base = &self.nodes[base];
+                let name = repo.as_str();
                 let unused = base.unused_deps.get(name).filter(|_| include_unused);
                 let keys = base.deps.get(name).into_iter().chain(unused);
                 let keys = keys.cloned().collect::<Vec<_>>();
                 if keys.is_empty() {
                     return Err(format!(
-                        "No module with the apparent repo name @{name} exists in the dependency \
+                        "No module with the apparent repo name {repo} exists in the dependency \
                          graph"
                     ));
                 }
                 Ok(keys)
             }
-            ModuleArg::Canonical(name) => {
+            ModuleArg::Canonical(repo) => {
                 let key = self
                     .nodes
                     .keys()
-                    .find(|key| self.canonical_repo_name(key) == *name);
+                    .find(|key| self.canonical_repo_name(key) == repo.as_str());
                 match key {
                     Some(key) if !include_unused && warn_unused && !self.is_used(key) => {
                         Err(unused(key, " version"))
                     }
                     Some(key) if visible(&key) => Ok(vec![key.clone()]),
                     _ => Err(format!(
-                        "No module with the canonical repo name @@{name} exists in the \
+                        "No module with the canonical repo name {repo} exists in the \
                          dependency graph"
                     )),
                 }
@@ -1394,7 +1396,8 @@ async fn show_repo(
         let parsed = ModuleArg::parse(arg).map_err(in_argument)?;
         // The repositories by the keys that Bazel shows them under.
         let repos = match &parsed {
-            ModuleArg::Apparent(name) => {
+            ModuleArg::Apparent(apparent) => {
+                let name = apparent.as_str();
                 let mapping = graph.repo_mapping(base).unwrap_or_default();
                 let repo = mapping.get(name).ok_or_else(|| {
                     let context = match graph.canonical_repo_name(base) {
@@ -1405,7 +1408,7 @@ async fn show_repo(
                 })?;
                 vec![(parsed.to_string(), repo.clone())]
             }
-            ModuleArg::Canonical(name) => vec![(parsed.to_string(), name.clone())],
+            ModuleArg::Canonical(repo) => vec![(parsed.to_string(), repo.as_str().to_owned())],
             _ => executor
                 .resolve(&parsed, base, false, false)
                 .map_err(in_argument)?
@@ -1421,7 +1424,8 @@ async fn show_repo(
                 if graph.is_extension_repo(&repo) {
                     return Err(ModError::Unsupported(format!(
                         "razel can't evaluate module extensions yet, so it can't show the \
-                         repository @@{repo}, which a module extension generates"
+                         repository {}, which a module extension generates",
+                        CanonicalRepo::new(repo.as_str())
                     )));
                 }
                 return Err(ModError::Argument(format!(
@@ -1468,7 +1472,8 @@ fn dump_repo_mapping(graph: &ModuleGraph, repos: &[String]) -> Result<String, Mo
             if graph.is_extension_repo(repo) {
                 return Err(ModError::Unsupported(format!(
                     "razel can't evaluate module extensions yet, so it can't tell the repository \
-                     mapping of @@{repo}, which a module extension generates"
+                     mapping of {}, which a module extension generates",
+                    CanonicalRepo::new(repo.as_str())
                 )));
             }
             missing.push(repo.as_str());
@@ -1687,6 +1692,7 @@ mod tests {
         REGISTRY, TOOLS, options, registry_files, resolve_files, resolve_files_with_tools,
         resolve_ok,
     };
+    use crate::bazel::label::MAIN_REPO;
     use assert_fs::prelude::*;
     use clap::Parser;
     use std::path::Path;
@@ -2423,9 +2429,9 @@ http_archive(
             ("a", ModuleArg::AllVersions("a".to_owned())),
             ("a@1.0", ModuleArg::Specific(key("a", "1.0"))),
             ("a@_", ModuleArg::Specific(key("a", ""))),
-            ("@a", ModuleArg::Apparent("a".to_owned())),
-            ("@@a+", ModuleArg::Canonical("a+".to_owned())),
-            ("@@", ModuleArg::Canonical(String::new())),
+            ("@a", ModuleArg::Apparent(ApparentRepo::new("a"))),
+            ("@@a+", ModuleArg::Canonical(CanonicalRepo::new("a+"))),
+            ("@@", ModuleArg::Canonical(MAIN_REPO)),
         ] {
             let parsed = ModuleArg::parse(arg).unwrap();
             assert_eq!(parsed, expected, "{arg}");
