@@ -572,8 +572,14 @@ impl<'a> Executor<'a> {
                 }
             }
             ModuleArg::Apparent(repo) => {
-                let base = &self.nodes[base];
                 let name = repo.as_str();
+                // The base module has a name for its own repository too. Bazel 9.3.3 looks
+                // for the name only among the modules that the base module depends on.
+                let own_name = self.graph.module(base).map(|module| &module.file.repo_name);
+                if own_name.is_some_and(|own_name| own_name == name) {
+                    return Ok(vec![base.clone()]);
+                }
+                let base = &self.nodes[base];
                 let unused = base.unused_deps.get(name).filter(|_| include_unused);
                 let keys = base.deps.get(name).into_iter().chain(unused);
                 let keys = keys.cloned().collect::<Vec<_>>();
@@ -2166,6 +2172,60 @@ http_archive(
         assert_eq!(
             output(&graph, &["deps", "@c", "--base_module=b", "--depth=1"]).await,
             "<root> (root@1.0)\n└╌╌╌c@2.0 \n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_module_names_its_own_repository() {
+        // Bazel 9.3.3 rejects these arguments, with "No module with the apparent repo name".
+        let graph = diamond().await;
+        let from_root = "<root> (root@1.0)\n├───a@1.0 \n└───b@1.0 \n\n";
+        for args in [
+            &["deps", "<root>", "--depth=1"][..],
+            &["deps", "@root", "--depth=1"],
+            &["graph", "--from=@root", "--depth=1"],
+            &["graph", "--base_module=@root", "--depth=1"],
+        ] {
+            assert_eq!(output(&graph, args).await, from_root, "{args:?}");
+        }
+        // `b` is the module that `b` calls `b`, and that `d` depends on by that name.
+        for base in ["b", "d"] {
+            let base = format!("--base_module={base}");
+            assert_eq!(
+                output(&graph, &["deps", "@b", &base, "--depth=1"]).await,
+                "<root> (root@1.0)\n└───b@1.0 \n\n",
+                "{base}"
+            );
+        }
+        // `a` has no name for `b`, nor for the root module.
+        for name in ["@b", "@root"] {
+            assert_eq!(
+                error(&graph, &["deps", name, "--base_module=a"]).await,
+                format!(
+                    "In module argument {name}: No module with the apparent repo name {name} \
+                     exists in the dependency graph. Type 'razel help mod' for syntax and help."
+                )
+            );
+        }
+
+        // The name is the one that the module gives its repository, which isn't the module's
+        // name here.
+        let root = "module(name = 'root', version = '1.0', repo_name = 'me')\n".to_owned()
+            + &dep("a", "1.0");
+        let graph = resolve_ok(&root, [("a@1.0", "")]).await;
+        assert_eq!(
+            output(&graph, &["deps", "@me"]).await,
+            "<root> (root@1.0)\n└───a@1.0 \n\n"
+        );
+        assert_eq!(
+            error(&graph, &["deps", "@root"]).await,
+            "In module argument @root: No module with the apparent repo name @root exists in \
+             the dependency graph. Type 'razel help mod' for syntax and help."
+        );
+        // The main repository has no definition to show, as in Bazel.
+        assert_eq!(
+            error(&graph, &["show_repo", "@me"]).await,
+            "In repo argument @me: no such repo. Type 'razel help mod' for syntax and help."
         );
     }
 
