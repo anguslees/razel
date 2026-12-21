@@ -161,25 +161,121 @@ async fn request_once(
     Ok((status, location, body))
 }
 
-/// Where a response from `uri` redirects to, given its `Location` header.
+/// A reference to a URI, in the parts that RFC 3986 splits one into. Its fragment is left
+/// out: it names a part of a file, and isn't sent to a server.
+struct Reference<'a> {
+    scheme: Option<&'a str>,
+    /// The host, with its port and user if it has them.
+    authority: Option<&'a str>,
+    path: &'a str,
+    query: Option<&'a str>,
+}
+
+impl<'a> Reference<'a> {
+    fn parse(reference: &'a str) -> Self {
+        let reference = reference
+            .split_once('#')
+            .map_or(reference, |(rest, _)| rest);
+        let (reference, query) = match reference.split_once('?') {
+            Some((rest, query)) => (rest, Some(query)),
+            None => (reference, None),
+        };
+        // A colon in a later segment of a path isn't the end of a scheme.
+        let (scheme, reference) = match reference.split_once(':') {
+            Some((scheme, rest)) if !scheme.is_empty() && !scheme.contains('/') => {
+                (Some(scheme), rest)
+            }
+            _ => (None, reference),
+        };
+        let (authority, path) = match reference.strip_prefix("//") {
+            Some(rest) => {
+                let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                (Some(authority), path)
+            }
+            None => (None, reference),
+        };
+        Self {
+            scheme,
+            authority,
+            path,
+            query,
+        }
+    }
+}
+
+/// The path `path` without its `.` and `..` segments, each of which stands for the segment
+/// before it, as in section 5.2.4 of RFC 3986.
+fn remove_dot_segments(path: &str) -> String {
+    // Removes the last segment of the output, with the slash before it.
+    fn pop(output: &mut String) {
+        output.truncate(output.rfind('/').unwrap_or(0));
+    }
+
+    let mut input = path;
+    let mut output = String::with_capacity(path.len());
+    while !input.is_empty() {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            pop(&mut output);
+        } else if input == "/.." {
+            input = "/";
+            pop(&mut output);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // The first segment, with the slash before it if it has one.
+            let end = input.bytes().skip(1).position(|byte| byte == b'/');
+            let (segment, rest) = input.split_at(end.map_or(input.len(), |end| end + 1));
+            output.push_str(segment);
+            input = rest;
+        }
+    }
+    output
+}
+
+/// Where a response from `uri` redirects to, given its `Location` header: the URI that the
+/// header refers to from `uri`, as in section 5.2 of RFC 3986.
 fn redirected(uri: &Uri, location: &str) -> anyhow::Result<Uri> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.parse()?);
+    let reference = Reference::parse(location);
+    let base_authority = uri.authority().map(|authority| authority.as_str());
+    // A reference has every part after the first part that it has, and the parts of `uri`
+    // before that.
+    let (authority, path, query) = if reference.scheme.is_some() || reference.authority.is_some() {
+        let path = remove_dot_segments(reference.path);
+        (reference.authority, path, reference.query)
+    } else if reference.path.is_empty() {
+        let query = reference.query.or(uri.query());
+        (base_authority, uri.path().to_owned(), query)
+    } else if reference.path.starts_with('/') {
+        let path = remove_dot_segments(reference.path);
+        (base_authority, path, reference.query)
+    } else {
+        // Relative to the directory of the redirecting file.
+        let directory = uri
+            .path()
+            .rsplit_once('/')
+            .map_or("", |(directory, _)| directory);
+        let path = remove_dot_segments(&format!("{directory}/{}", reference.path));
+        (base_authority, path, reference.query)
+    };
+
+    let scheme = reference.scheme.or(uri.scheme_str()).unwrap_or("http");
+    if !["http", "https"].contains(&scheme.to_ascii_lowercase().as_str()) {
+        anyhow::bail!("`{scheme}` URLs can't be downloaded");
     }
-    let scheme = uri.scheme_str().unwrap_or("http");
-    if let Some(rest) = location.strip_prefix("//") {
-        return Ok(format!("{scheme}://{rest}").parse()?);
-    }
-    let authority = uri.authority().map_or("", |authority| authority.as_str());
-    if location.starts_with('/') {
-        return Ok(format!("{scheme}://{authority}{location}").parse()?);
-    }
-    // Relative to the directory of the redirecting file.
-    let directory = uri
-        .path()
-        .rsplit_once('/')
-        .map_or("", |(directory, _)| directory);
-    Ok(format!("{scheme}://{authority}{directory}/{location}").parse()?)
+    let authority = authority.context("the URL has no host")?;
+    let path = if path.is_empty() { "/" } else { &path };
+    let query = query.map_or(String::new(), |query| format!("?{query}"));
+    Ok(format!("{scheme}://{authority}{path}{query}").parse()?)
 }
 
 impl HttpCache for Uncached {
@@ -276,6 +372,14 @@ mod tests {
                         format!("Location: http://{address}/found\r\n"),
                         "",
                     ),
+                    "/dir/sub/up" => ("302 Found", "Location: ../found\r\n".to_owned(), ""),
+                    "/dir/query?old" => ("302 Found", "Location: ?new\r\n".to_owned(), ""),
+                    "/dir/query?new" => ("200 OK", String::new(), "hello"),
+                    "/other-scheme" => (
+                        "302 Found",
+                        "Location: ftp://example.com/file\r\n".to_owned(),
+                        "",
+                    ),
                     "/loop" => ("302 Found", "Location: /loop\r\n".to_owned(), ""),
                     "/broken" => ("500 Internal Server Error", String::new(), "oops"),
                     "/forbidden" => ("403 Forbidden", String::new(), "no"),
@@ -326,10 +430,28 @@ mod tests {
     async fn follows_redirects() {
         let (server, _) = serve().await;
         let http = uncached();
-        for path in ["moved", "dir/moved", "elsewhere"] {
+        for path in [
+            "moved",
+            "dir/moved",
+            "elsewhere",
+            "dir/sub/up",
+            "dir/query?old",
+        ] {
             let body = http.get(&format!("{server}/{path}")).await.unwrap();
             assert_eq!(body.unwrap(), "hello", "{path}");
         }
+
+        let error = http
+            .get(&format!("{server}/other-scheme"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "failed to download {server}/other-scheme: invalid redirect to \
+                 `ftp://example.com/file`: `ftp` URLs can't be downloaded"
+            )
+        );
 
         let error = http.get(&format!("{server}/loop")).await.unwrap_err();
         assert_eq!(
@@ -390,11 +512,113 @@ mod tests {
         let from: Uri = "https://example.com/a/b?query".parse().unwrap();
         for (location, expected) in [
             ("https://other.example/c", "https://other.example/c"),
+            ("HTTP://other.example", "http://other.example/"),
             ("//other.example/c", "https://other.example/c"),
             ("/c/d?e", "https://example.com/c/d?e"),
             ("c", "https://example.com/a/c"),
+            // A query alone is of the same file.
+            ("?new", "https://example.com/a/b?new"),
+            ("", "https://example.com/a/b?query"),
+            ("#part", "https://example.com/a/b?query"),
+            ("../c/./d", "https://example.com/c/d"),
+            ("../../../c", "https://example.com/c"),
+            // A colon is the end of a scheme only in the first segment.
+            ("./c:d/e", "https://example.com/a/c:d/e"),
+            ("c/d:e", "https://example.com/a/c/d:e"),
         ] {
-            assert_eq!(redirected(&from, location).unwrap(), expected, "{location}");
+            let to = redirected(&from, location).unwrap();
+            assert_eq!(to.to_string(), expected, "{location}");
+        }
+
+        let root: Uri = "http://example.com".parse().unwrap();
+        assert_eq!(
+            redirected(&root, "c").unwrap().to_string(),
+            "http://example.com/c"
+        );
+
+        for (location, error) in [
+            ("ftp://example.com/c", "`ftp` URLs can't be downloaded"),
+            ("file:///etc/passwd", "`file` URLs can't be downloaded"),
+            (
+                "mailto:someone@example.com",
+                "`mailto` URLs can't be downloaded",
+            ),
+            ("c:d/e", "`c` URLs can't be downloaded"),
+            ("http:c", "the URL has no host"),
+            ("/a b", "invalid uri character"),
+        ] {
+            let message = redirected(&from, location).unwrap_err().to_string();
+            assert_eq!(message, error, "{location}");
+        }
+    }
+
+    /// The examples of section 5.4 of RFC 3986, without the fragments.
+    #[test]
+    fn redirects_resolve_like_rfc_3986() {
+        let base: Uri = "http://a/b/c/d;p?q".parse().unwrap();
+        for (reference, expected) in [
+            // Normal examples.
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("//g", "http://g/"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q"),
+            ("g#s", "http://a/b/c/g"),
+            ("g?y#s", "http://a/b/c/g?y"),
+            (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"),
+            ("g;x?y#s", "http://a/b/c/g;x?y"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../", "http://a/"),
+            ("../../g", "http://a/g"),
+            // Abnormal examples.
+            ("../../../g", "http://a/g"),
+            ("../../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"),
+            ("g..", "http://a/b/c/g.."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g?y/../x", "http://a/b/c/g?y/../x"),
+            ("g#s/./x", "http://a/b/c/g"),
+            ("g#s/../x", "http://a/b/c/g"),
+            ("http://b/c/../d", "http://b/d"),
+        ] {
+            let resolved = redirected(&base, reference).unwrap();
+            assert_eq!(resolved.to_string(), expected, "{reference}");
+        }
+    }
+
+    #[test]
+    fn dot_segments_are_removed() {
+        for (path, expected) in [
+            ("/a/b/c/./../../g", "/a/g"),
+            ("mid/content=5/../6", "mid/6"),
+            ("/", "/"),
+            ("", ""),
+            ("/..", "/"),
+            ("/a/..", "/"),
+            ("/a/.", "/a/"),
+            ("/\u{e9}/../\u{65e5}/x", "/\u{65e5}/x"),
+        ] {
+            assert_eq!(remove_dot_segments(path), expected, "{path}");
         }
     }
 }
