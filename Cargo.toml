@@ -71,4 +71,4 @@ proptest = "1.0"
 tempfile = "3"
 # NativeLink isn't on crates.io. Tests run it in-process as their RBE service (see src/rbe/testenv.rs).
 nativelink = { git = "https://github.com/TraceMachina/nativelink", tag = "v1.10.0" }
-nativelink-config = { git = "https://github.com/TraceMachina/nativelink", tag = "v1.10.0" }
+nativelink-config = { git = "https://github.com/TraceMachina/nativelink", tag = "v1.10.3" }
