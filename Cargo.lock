@@ -3545,9 +3545,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mimalloc",
- "nativelink-config 1.10.3",
- "nativelink-error 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-proto",
  "nativelink-scheduler",
  "nativelink-service",
  "nativelink-store",
@@ -3565,61 +3565,18 @@ dependencies = [
 
 [[package]]
 name = "nativelink-config"
-version = "1.10.0"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
-dependencies = [
- "byte-unit",
- "jiff",
- "nativelink-error 1.10.0",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "serde_json5",
- "shellexpand",
- "tracing",
-]
-
-[[package]]
-name = "nativelink-config"
 version = "1.10.3"
 source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.3#7c555300503a50938c7d4a3e535b719875e677be"
 dependencies = [
  "byte-unit",
  "jiff",
- "nativelink-error 1.10.3",
+ "nativelink-error",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "serde_json5",
  "shellexpand",
  "tracing",
-]
-
-[[package]]
-name = "nativelink-error"
-version = "1.10.0"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
-dependencies = [
- "base64 0.22.1",
- "caps",
- "cc",
- "jiff",
- "mongodb",
- "nativelink-metric 1.10.0",
- "nativelink-proto 1.10.0",
- "prost",
- "prost-types",
- "redis",
- "reqwest",
- "rustls-pki-types",
- "serde",
- "serde_json5",
- "tokio",
- "tonic",
- "url",
- "uuid",
- "walkdir",
- "zip",
 ]
 
 [[package]]
@@ -3632,8 +3589,8 @@ dependencies = [
  "cc",
  "jiff",
  "mongodb",
- "nativelink-metric 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-metric",
+ "nativelink-proto",
  "prost",
  "prost-types",
  "redis",
@@ -3651,36 +3608,14 @@ dependencies = [
 
 [[package]]
 name = "nativelink-metric"
-version = "1.10.0"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
-dependencies = [
- "async-lock",
- "nativelink-metric-macro-derive 1.10.0",
- "parking_lot",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "nativelink-metric"
 version = "1.10.3"
 source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.3#7c555300503a50938c7d4a3e535b719875e677be"
 dependencies = [
  "async-lock",
- "nativelink-metric-macro-derive 1.10.3",
+ "nativelink-metric-macro-derive",
  "parking_lot",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "nativelink-metric-macro-derive"
-version = "1.10.0"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -3691,18 +3626,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "nativelink-proto"
-version = "1.10.0"
-source = "git+https://github.com/TraceMachina/nativelink?tag=v1.10.0#78f956c85b202ac668fd4dfc9994088b8ae8daa2"
-dependencies = [
- "derive_more 2.1.1",
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -3743,10 +3666,10 @@ dependencies = [
  "jiff",
  "lru",
  "mock_instant",
- "nativelink-config 1.10.3",
- "nativelink-error 1.10.3",
- "nativelink-metric 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-store",
  "nativelink-util",
  "opentelemetry",
@@ -3777,10 +3700,10 @@ dependencies = [
  "futures",
  "http-body-util",
  "hyper",
- "nativelink-config 1.10.3",
- "nativelink-error 1.10.3",
- "nativelink-metric 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-scheduler",
  "nativelink-store",
  "nativelink-util",
@@ -3839,10 +3762,10 @@ dependencies = [
  "libc",
  "lz4_flex",
  "mongodb",
- "nativelink-config 1.10.3",
- "nativelink-error 1.10.3",
- "nativelink-metric 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-redis-tester",
  "nativelink-util",
  "opentelemetry",
@@ -3889,10 +3812,10 @@ dependencies = [
  "libc",
  "lru",
  "mock_instant",
- "nativelink-config 1.10.3",
- "nativelink-error 1.10.3",
- "nativelink-metric 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-http",
@@ -3937,10 +3860,10 @@ dependencies = [
  "formatx",
  "futures",
  "libc",
- "nativelink-config 1.10.3",
- "nativelink-error 1.10.3",
- "nativelink-metric 1.10.3",
- "nativelink-proto 1.10.3",
+ "nativelink-config",
+ "nativelink-error",
+ "nativelink-metric",
+ "nativelink-proto",
  "nativelink-store",
  "nativelink-util",
  "opentelemetry",
@@ -4893,7 +4816,7 @@ dependencies = [
  "md-5",
  "mur3",
  "nativelink",
- "nativelink-config 1.10.0",
+ "nativelink-config",
  "predicates",
  "proptest",
  "prost",
