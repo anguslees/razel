@@ -19,7 +19,7 @@ pub(super) const DEPENDENCIES: &[Dependency] = &[
     ("apple_support", "2.5.2", Some("apple_support")),
     ("rules_apple", "4.1.0", None),
     ("rules_swift", "3.1.2", None),
-    ("abseil-cpp", "20250814.1", None),
+    ("abseil-cpp", "20250814.2", None),
 ];
 
 /// Every vendored file.
