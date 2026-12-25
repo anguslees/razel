@@ -1,0 +1,23 @@
+# cargo-deny configuration. Run with `cargo deny check`.
+
+[graph]
+all-features = true
+# Dev-dependencies (e.g. the in-process NativeLink test service) are not shipped.
+exclude-dev = true
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    # Rust Foundation's post-quantum cryptography guidance
+    # (https://rustfoundation.org/media/rust-post-quantum-cryptography-and-you/)
+    # flags crates that lack post-quantum support. `ring` has none.
+    { crate = "ring", reason = "no post-quantum support; use aws-lc-rs or graviola" },
+    # native-tls uses Secure Transport on macOS, which has no post-quantum support.
+    { crate = "native-tls", reason = "no post-quantum support on macOS; use rustls" },
+    # These only support post-quantum crypto via their aws-lc-rs feature flags,
+    # and otherwise default to ring. Remove from this list if adding them with
+    # that configuration.
+    { crate = "quinn", reason = "needs aws-lc-rs feature for post-quantum support" },
+    { crate = "quinn-proto", reason = "needs aws-lc-rs feature for post-quantum support" },
+    { crate = "rcgen", reason = "needs aws-lc-rs feature for post-quantum support" },
+]
