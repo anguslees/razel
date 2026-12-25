@@ -8,6 +8,11 @@
   ],
   "packageRules": [
     {
+      "description": "The vendored @bazel_tools deps are minimum versions that downstream bzlmod resolution inherits; only bump them when re-syncing from upstream Bazel.",
+      "matchFileNames": ["third_party/bazel_tools/**"],
+      "enabled": false
+    },
+    {
       "description": "NativeLink crates share types, so they must be updated together.",
       "matchPackageNames": ["nativelink", "nativelink-config"],
       "groupName": "nativelink"
