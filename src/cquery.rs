@@ -1186,9 +1186,7 @@ mod tests {
         }
         let workspace = Workspace::new(
             root.path(),
-            Arc::new(crate::bazel::InvocationOptions {
-                ignore_dev_dependency: false,
-            }),
+            Arc::new(crate::bazel::InvocationOptions::default()),
         )
         .await
         .unwrap();

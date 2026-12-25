@@ -13,6 +13,8 @@ tokio = { version = "1", features = [
     "signal",
     "tracing",
     "io-std",
+    "time",
+    "net",
     "sync",
 ] }
 # TLS is rustls, with Graviola's cryptography (below) rather than tonic's C-based providers.
@@ -49,6 +51,25 @@ mur3 = "0.1"
 sha1 = "0.11"
 sha2 = "0.11"
 tokio-util = { version = "0.7", features = ["io"] }
+indexmap = "2"
+serde = { version = "1", features = ["derive"] }
+# The HTTP client of the placeholder `http_cache`. tonic depends on these already. Like tonic's,
+# its TLS is rustls with Graviola's cryptography, so hyper-rustls builds in no provider.
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = [
+    "http1",
+    "http2",
+    "native-tokio",
+    "tls12",
+] }
+hyper-util = { version = "0.1", default-features = false, features = [
+    "client-legacy",
+    "http1",
+    "http2",
+    "tokio",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

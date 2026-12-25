@@ -190,6 +190,24 @@ rust_test(
 )
 
 rust_test(
+    name = "mod_tests",
+    srcs = ["tests/mod_command.rs"],
+    aliases = aliases(),
+    # The tests give a registry the modules that @bazel_tools depends on.
+    data = [
+        ":razel",
+        "third_party/bazel_tools/embedded_tools/MODULE.bazel",
+    ],
+    rustc_env = {
+        "CARGO_BIN_EXE_razel": "$(rootpath :razel)",
+        "CARGO_MANIFEST_DIR": ".",
+    },
+    size = "small",
+    version = "0.1.0",
+    deps = _INTEGRATION_TEST_DEPS,
+)
+
+rust_test(
     name = "cquery_tests",
     srcs = ["tests/cquery.rs"],
     aliases = aliases(),

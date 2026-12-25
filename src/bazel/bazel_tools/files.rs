@@ -2,25 +2,10 @@
 
 //! The files of `@bazel_tools` from Bazel 9.3.3, with razel's patches.
 
-use super::{Dependency, Files};
+use super::Files;
 
-/// The `bazel_dep()`s of `MODULE.bazel`.
-pub(super) const DEPENDENCIES: &[Dependency] = &[
-    ("rules_license", "1.0.0", Some("rules_license")),
-    ("buildozer", "8.5.1", Some("buildozer")),
-    ("platforms", "1.0.0", Some("platforms")),
-    ("zlib", "1.3.1.bcr.5", Some("zlib")),
-    ("bazel_features", "1.42.1", None),
-    ("protobuf", "33.4", Some("com_google_protobuf")),
-    ("rules_java", "9.1.0", Some("rules_java")),
-    ("rules_cc", "0.2.17", Some("rules_cc")),
-    ("rules_python", "1.7.0", Some("rules_python")),
-    ("rules_shell", "0.6.1", Some("rules_shell")),
-    ("apple_support", "2.5.2", Some("apple_support")),
-    ("rules_apple", "4.1.0", None),
-    ("rules_swift", "3.1.2", None),
-    ("abseil-cpp", "20250814.1", None),
-];
+/// The Bazel release that the files are from.
+pub(super) const BAZEL_VERSION: &str = "9.3.3";
 
 /// Every vendored file.
 pub(super) const FILES: Files = embedded_files![

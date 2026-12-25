@@ -1,4 +1,5 @@
 use crate::bazel::InvocationOptions;
+use crate::bazel::bzlmod::resolution::CheckMode;
 use crate::query::{OrderOutput, QueryOutput};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use fastrace::collector::ConsoleReporter;
@@ -7,14 +8,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tracing_indicatif::IndicatifLayer;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod actions;
 mod aquery;
 mod bazel;
 mod bep;
 mod cquery;
+mod http_cache;
 mod make_variables;
+mod mod_command;
 mod query;
 mod query_engine;
 mod query_syntax;
@@ -50,6 +53,45 @@ pub struct Cli {
         value_name = "BOOL"
     )]
     pub ignore_dev_dependency: bool,
+
+    /// A registry to look for Bazel modules in, instead of the Bazel Central Registry. Earlier
+    /// registries take precedence
+    #[arg(long, global = true, value_name = "URL")]
+    pub registry: Vec<String>,
+
+    /// What to do if a version of a module that the root module depends on isn't the version
+    /// that is selected
+    #[arg(
+        long = "check_direct_dependencies",
+        global = true,
+        value_enum,
+        default_value_t = CheckMode::Warning,
+        value_name = "MODE"
+    )]
+    pub check_direct_dependencies: CheckMode,
+
+    /// What to do if a module isn't compatible with the version of Bazel that razel is like
+    #[arg(
+        long = "check_bazel_compatibility",
+        global = true,
+        value_enum,
+        default_value_t = CheckMode::Error,
+        value_name = "MODE"
+    )]
+    pub check_bazel_compatibility: CheckMode,
+
+    /// Yanked versions of modules to accept, as NAME@VERSION separated by commas, or `all`
+    #[arg(long = "allow_yanked_versions", global = true, value_name = "MODULES")]
+    pub allow_yanked_versions: Vec<String>,
+
+    /// Take a module from a local directory, as NAME=PATH
+    #[arg(
+        long = "override_module",
+        global = true,
+        value_name = "NAME=PATH",
+        value_parser = parse_override_module
+    )]
+    pub override_module: Vec<(String, PathBuf)>,
 
     /// Write build events as length-delimited protobuf messages
     #[arg(long = "build_event_binary_file", global = true, value_name = "PATH")]
@@ -96,6 +138,8 @@ pub enum Commands {
     Clean(CleanArgs),
     /// Stops the server, which razel doesn't have
     Shutdown(ShutdownArgs),
+    /// Queries the modules that the workspace depends on
+    Mod(mod_command::ModArgs),
 }
 
 /// Options of `clean`, like Bazel's. Razel doesn't write output files or run a server yet, so
@@ -250,6 +294,14 @@ pub struct BuildOptions {
     defines: Vec<(String, String)>,
     #[arg(long = "platforms")]
     platform: Option<String>,
+}
+
+fn parse_override_module(value: &str) -> Result<(String, PathBuf), String> {
+    let (name, path) = value
+        .split_once('=')
+        .ok_or_else(|| "module overrides must have the form NAME=PATH".to_owned())?;
+    bazel::bzlmod::module_file::validate_module_name(name)?;
+    Ok((name.to_owned(), PathBuf::from(path)))
 }
 
 fn parse_define(value: &str) -> Result<(String, String), String> {
@@ -510,7 +562,12 @@ enum RazelError {
     QueryFailure(anyhow::Error),
     Interrupted(anyhow::Error),
     LocalEnvironmentalError(anyhow::Error),
-    Context { error: Box<Self>, message: String },
+    /// `mod` couldn't tell what to do, or couldn't resolve the modules.
+    ModFailure(anyhow::Error),
+    Context {
+        error: Box<Self>,
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -521,6 +578,8 @@ pub(crate) enum BazelExitCode {
     AnalysisFailure,
     Interrupted,
     LocalEnvironmentalError,
+    /// What Bazel's `mod` exits with when it can't resolve the modules.
+    BlazeInternalError,
 }
 
 impl BazelExitCode {
@@ -533,6 +592,7 @@ impl BazelExitCode {
             Self::AnalysisFailure => 7,
             Self::Interrupted => 8,
             Self::LocalEnvironmentalError => 36,
+            Self::BlazeInternalError => 37,
         }
     }
 
@@ -543,6 +603,7 @@ impl BazelExitCode {
             7 => Self::AnalysisFailure,
             8 => Self::Interrupted,
             36 => Self::LocalEnvironmentalError,
+            37 => Self::BlazeInternalError,
             _ => Self::BuildFailure,
         }
     }
@@ -555,6 +616,7 @@ impl BazelExitCode {
             Self::AnalysisFailure => "ANALYSIS_FAILURE",
             Self::Interrupted => "INTERRUPTED",
             Self::LocalEnvironmentalError => "LOCAL_ENVIRONMENTAL_ERROR",
+            Self::BlazeInternalError => "BLAZE_INTERNAL_ERROR",
         }
     }
 }
@@ -577,6 +639,21 @@ impl RazelError {
         }
     }
 
+    fn from_mod(error: mod_command::ModError) -> Self {
+        use mod_command::ModError;
+        match error {
+            error @ (ModError::Argument(_)
+            | ModError::Unsupported(_)
+            | ModError::NotInWorkspace(_)) => Self::CommandLineError(error.into()),
+            error @ (ModError::Environment(_) | ModError::Output(_)) => {
+                Self::LocalEnvironmentalError(error.into())
+            }
+            error @ (ModError::Subcommand(_) | ModError::Resolution(_)) => {
+                Self::ModFailure(error.into())
+            }
+        }
+    }
+
     fn exit_code(&self) -> BazelExitCode {
         match self {
             Self::Cli(error) if error.exit_code() == 0 => BazelExitCode::Success,
@@ -587,6 +664,7 @@ impl RazelError {
             Self::BuildFailure(_) => BazelExitCode::BuildFailure,
             Self::Interrupted(_) => BazelExitCode::Interrupted,
             Self::LocalEnvironmentalError(_) => BazelExitCode::LocalEnvironmentalError,
+            Self::ModFailure(_) => BazelExitCode::BlazeInternalError,
             Self::Context { error, .. } => error.exit_code(),
         }
     }
@@ -617,6 +695,7 @@ impl fmt::Display for RazelError {
             | Self::CommandLineError(error)
             | Self::QueryFailure(error)
             | Self::Interrupted(error)
+            | Self::ModFailure(error)
             | Self::LocalEnvironmentalError(error) => write!(formatter, "{error:#}"),
             Self::QuerySyntax(error) => error.fmt(formatter),
             Self::Context { error, message } => write!(formatter, "{error}\n{message}"),
@@ -632,11 +711,18 @@ impl std::error::Error for RazelError {
             | Self::CommandLineError(error)
             | Self::QueryFailure(error)
             | Self::Interrupted(error)
+            | Self::ModFailure(error)
             | Self::LocalEnvironmentalError(error) => Some(error.as_ref()),
             Self::QuerySyntax(error) => Some(error),
             Self::Context { error, .. } => Some(error),
         }
     }
+}
+
+/// Whether a span or an event is razel's own. Only these get progress bars: libraries have
+/// spans of their own, such as tokio's for each lock and timer and h2's for each frame.
+fn is_razel_span(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target().split("::").next() == Some(module_path!())
 }
 
 #[tokio::main]
@@ -709,7 +795,7 @@ async fn run() -> Result<(), RazelError> {
 
     tracing_subscriber::registry()
         .with(console_layer)
-        .with(IndicatifLayer::new())
+        .with(IndicatifLayer::new().with_filter(filter_fn(is_razel_span)))
         .with(bep_layer)
         .init();
 
@@ -793,6 +879,9 @@ async fn run() -> Result<(), RazelError> {
             Commands::Clean(_) => clean().await,
             // Like Bazel when no server is running, there is nothing to stop.
             Commands::Shutdown(_) => Ok(()),
+            Commands::Mod(args) => mod_command::run(&mut stdout, options, args)
+                .await
+                .map_err(RazelError::from_mod),
         }
     };
 

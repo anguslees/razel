@@ -242,6 +242,7 @@ impl Invocation {
             Commands::Aquery(_) => ("aquery", Vec::new()),
             Commands::Clean(_) => ("clean", Vec::new()),
             Commands::Shutdown(_) => ("shutdown", Vec::new()),
+            Commands::Mod(_) => ("mod", Vec::new()),
         };
 
         Ok(Self {
@@ -772,6 +773,30 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
             cli.ignore_dev_dependency
         ));
     }
+    // The options of module resolution.
+    let explicit_global = |id| matches.value_source(id) == Some(ValueSource::CommandLine);
+    if explicit_global("registry") {
+        options.extend(cli.registry.iter().map(|url| format!("--registry={url}")));
+    }
+    for (id, mode) in [
+        ("check_direct_dependencies", cli.check_direct_dependencies),
+        ("check_bazel_compatibility", cli.check_bazel_compatibility),
+    ] {
+        if explicit_global(id) {
+            let mode = mode.to_possible_value().unwrap();
+            options.push(format!("--{id}={}", mode.get_name()));
+        }
+    }
+    if explicit_global("allow_yanked_versions") {
+        let allowed = cli.allow_yanked_versions.iter();
+        options.extend(allowed.map(|modules| format!("--allow_yanked_versions={modules}")));
+    }
+    if explicit_global("override_module") {
+        let overrides = cli.override_module.iter();
+        options.extend(
+            overrides.map(|(name, path)| format!("--override_module={name}={}", path.display())),
+        );
+    }
     for (name, path) in [
         ("build_event_binary_file", &cli.build_event_binary_file),
         ("build_event_json_file", &cli.build_event_json_file),
@@ -802,6 +827,7 @@ fn explicit_options(cli: &Cli, matches: &ArgMatches) -> Vec<String> {
         ),
         Commands::Clean(_) => ("clean", None, None),
         Commands::Shutdown(_) => ("shutdown", None, None),
+        Commands::Mod(_) => ("mod", None, None),
     };
     let Some(matches) = matches.subcommand_matches(subcommand) else {
         return options;
@@ -1001,6 +1027,32 @@ mod tests {
             .unwrap();
         let cli = Cli::from_arg_matches(&matches).unwrap();
         explicit_options(&cli, &matches)
+    }
+
+    #[test]
+    fn explicit_options_report_module_resolution_flags() {
+        assert!(parsed_explicit_options(&["mod", "graph"]).is_empty());
+        assert_eq!(
+            parsed_explicit_options(&[
+                "mod",
+                "graph",
+                "--registry=https://a.example",
+                "--registry",
+                "file:///registry",
+                "--check_direct_dependencies=error",
+                "--check_bazel_compatibility=off",
+                "--allow_yanked_versions=a@1.0,b@2.0",
+                "--override_module=local=../local",
+            ]),
+            [
+                "--registry=https://a.example",
+                "--registry=file:///registry",
+                "--check_direct_dependencies=error",
+                "--check_bazel_compatibility=off",
+                "--allow_yanked_versions=a@1.0,b@2.0",
+                "--override_module=local=../local",
+            ]
+        );
     }
 
     #[test]

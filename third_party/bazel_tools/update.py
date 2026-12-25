@@ -8,7 +8,7 @@ release into embedded_tools/ here, leaving out the bundled JDK and prebuilt
 binaries, and applies razel's patches to them. It also generates:
 
 * src/bazel/bazel_tools/files.rs, which embeds the files in razel's binary,
-  and records the bazel_dep()s of their MODULE.bazel, and
+  and records the Bazel release that they are from, and
 * deleted_packages.bazelrc, which keeps Bazel from loading the vendored BUILD
   files as packages of razel when it builds razel.
 
@@ -158,72 +158,21 @@ def apply_patches(root):
     return [patch.name for patch in patches]
 
 
-class _Ignored:
-    """Stands in for what MODULE.bazel calls that declares no dependency."""
-
-    def __call__(self, *args, **kwargs):
-        return self
-
-    def __getattr__(self, name):
-        return self
-
-
-def module_dependencies(module_bazel):
-    """Returns the bazel_dep()s of a MODULE.bazel file of a non-root module, as
-    (name, version, repo name or None) tuples.
-
-    MODULE.bazel files are also Python, so this evaluates one with stubs. Any
-    other function fails, so that a new one gets considered here.
-    """
-    dependencies = []
-
-    def bazel_dep(
-        *,
-        name,
-        version="",
-        max_compatibility_level=-1,
-        repo_name="",
-        dev_dependency=False,
-    ):
-        del max_compatibility_level  # Unused.
-        if not dev_dependency:
-            dependencies.append((name, version, name if repo_name == "" else repo_name))
-
-    ignored = _Ignored()
-    functions = {
-        "bazel_dep": bazel_dep,
-        "module": ignored,
-        "register_execution_platforms": ignored,
-        "register_toolchains": ignored,
-        "use_extension": ignored,
-        "use_repo": ignored,
-        "use_repo_rule": ignored,
-    }
-    exec(compile(module_bazel, "MODULE.bazel", "exec"), {"__builtins__": {}, **functions})
-    return dependencies
-
-
 def rust_string(value):
     return json.dumps(value)
 
 
 def files_rs(version, files):
-    dependencies = "".join(
-        f"    ({rust_string(name)}, {rust_string(version)}, "
-        + (f"Some({rust_string(repo)})" if repo is not None else "None")
-        + "),\n"
-        for name, version, repo in module_dependencies(files["MODULE.bazel"])
-    )
     paths = "".join(f"    {rust_string(path)},\n" for path in sorted(files))
     return (
         RUST_HEADER
         + "\n"
         + f"//! The files of `@bazel_tools` from Bazel {version}, with razel's patches.\n"
         + "\n"
-        + "use super::{Dependency, Files};\n"
+        + "use super::Files;\n"
         + "\n"
-        + "/// The `bazel_dep()`s of `MODULE.bazel`.\n"
-        + f"pub(super) const DEPENDENCIES: &[Dependency] = &[\n{dependencies}];\n"
+        + "/// The Bazel release that the files are from.\n"
+        + f"pub(super) const BAZEL_VERSION: &str = {rust_string(version)};\n"
         + "\n"
         + "/// Every vendored file.\n"
         + f"pub(super) const FILES: Files = embedded_files![\n{paths}];\n"

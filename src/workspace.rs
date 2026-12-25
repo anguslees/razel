@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use crate::bazel::InvocationOptions;
+use crate::bazel::bzlmod::module_file::{ModuleFile, ModuleFileSource, eval_module_file};
+use crate::bazel::bzlmod::{ModuleGraph, ModuleKey};
 use crate::bazel::label::{
     BAZEL_TOOLS_REPO, CanonicalLabel, CanonicalRepo, MAIN_REPO, Repo, TargetPattern,
     TargetPatternKind,
@@ -8,11 +10,13 @@ use crate::bazel::label::{
 use crate::bazel::package::{BoxFileStore, DynFileStore, FileStore, Package, PackageId};
 use crate::bazel::repo::{LocalFileStore, PackageNotFound, Repository};
 use crate::bazel::target::{Target, TargetView};
+use crate::http_cache::HttpCache;
 use crate::shared_error::SharedError;
 use futures::FutureExt;
 use futures::TryFutureExt;
 use futures::future::{BoxFuture, Shared};
 use futures::stream::{BoxStream, FuturesUnordered, StreamExt};
+use indexmap::IndexMap;
 use starlark::environment::FrozenModule;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -71,6 +75,10 @@ impl RecentPackages {
 pub struct Workspace {
     path: PathBuf,
     invocation_options: Arc<InvocationOptions>,
+    /// Where files on HTTP servers, such as those of module registries, are read from.
+    http: Arc<dyn HttpCache>,
+    root_module: tokio::sync::OnceCell<Arc<ModuleFile>>,
+    module_graph: tokio::sync::OnceCell<Arc<ModuleGraph>>,
     repositories: RwLock<HashMap<CanonicalRepo<'static>, RepositoryFuture>>,
     loaded_deps: RwLock<HashMap<CanonicalLabel<'static>, FrozenModuleFuture>>,
     loaded_packages: RwLock<HashMap<PackageId<'static>, LoadedPackageEntry>>,
@@ -134,6 +142,16 @@ impl Workspace {
         start_dir: impl AsRef<Path>,
         invocation_options: Arc<InvocationOptions>,
     ) -> Result<Arc<Self>, std::io::Error> {
+        let http = Arc::new(crate::http_cache::Uncached::new());
+        Self::with_http(start_dir, invocation_options, http).await
+    }
+
+    /// Like [`Self::new`], with the files of HTTP servers from `http`.
+    pub(crate) async fn with_http(
+        start_dir: impl AsRef<Path>,
+        invocation_options: Arc<InvocationOptions>,
+        http: Arc<dyn HttpCache>,
+    ) -> Result<Arc<Self>, std::io::Error> {
         let current_dir = Self::find_root(start_dir).await?.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -144,6 +162,9 @@ impl Workspace {
         let workspace = Arc::new(Self {
             path: current_dir.clone(),
             invocation_options,
+            http,
+            root_module: tokio::sync::OnceCell::new(),
+            module_graph: tokio::sync::OnceCell::new(),
             repositories: RwLock::new(HashMap::new()),
             loaded_deps: RwLock::new(HashMap::new()),
             loaded_packages: RwLock::new(HashMap::new()),
@@ -156,8 +177,9 @@ impl Workspace {
             MAIN_REPO,
             Repository::new(workspace.clone(), MAIN_REPO, files),
         );
-        workspace.add_repository(BAZEL_TOOLS_REPO, async {
-            Ok(crate::bazel::bazel_tools::repository())
+        workspace.add_repository(BAZEL_TOOLS_REPO, {
+            let workspace = workspace.clone();
+            async move { crate::bazel::bazel_tools::repository(&workspace).await }
         });
         Ok(workspace)
     }
@@ -198,15 +220,112 @@ impl Workspace {
             .map_err(|error| anyhow::Error::new(error).context("Failed to evaluate repository"))
     }
 
-    pub async fn main_module(&self) -> anyhow::Result<crate::bazel::bzlmod::Module> {
-        let repo = self.main_repo().await?;
-        crate::bazel::bzlmod::eval_module(
-            repo.files(),
-            "MODULE.bazel",
-            true,
-            self.invocation_options.ignore_dev_dependency,
-        )
-        .await
+    /// What the workspace's `MODULE.bazel` file declares. A workspace without the file is a
+    /// module that declares nothing.
+    pub async fn root_module(&self) -> anyhow::Result<Arc<ModuleFile>> {
+        self.root_module
+            .get_or_try_init(|| async {
+                let path = self.path.join("MODULE.bazel");
+                let content = match tokio::fs::read_to_string(&path).await {
+                    Ok(content) => content,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error)
+                            .context(format!("error reading {}", path.display())));
+                    }
+                };
+                let files: BoxFileStore<'static> = Arc::from(DynFileStore::new_box(Box::new(
+                    crate::bazel::package::TypeErasingFileStore(LocalFileStore::new(
+                        self.path.clone(),
+                    )),
+                )));
+                let display_name = path.display().to_string();
+                let source = ModuleFileSource {
+                    display_name: &display_name,
+                    content,
+                    files: Some(&files),
+                };
+                let ignore_dev_deps = self.invocation_options.modules.ignore_dev_dependency;
+                eval_module_file(&ModuleKey::ROOT, source, ignore_dev_deps)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+
+    /// The modules that the workspace depends on, with the version of each that was selected.
+    ///
+    /// The first call reads the `MODULE.bazel` files of the modules from their registries, and
+    /// that of `bazel_tools` from razel itself. It doesn't fetch the repositories of the
+    /// modules.
+    pub async fn module_graph(&self) -> anyhow::Result<Arc<ModuleGraph>> {
+        self.module_graph
+            .get_or_try_init(|| async {
+                let root = self.root_module().await?;
+                let bazel_tools = crate::bazel::bazel_tools::module_file().await?;
+                let options = &self.invocation_options.modules;
+                crate::bazel::bzlmod::resolution::resolve(
+                    &root,
+                    &bazel_tools,
+                    &self.path,
+                    self.http.clone(),
+                    options,
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await
+            .cloned()
+    }
+
+    /// The canonical names of the repositories that the main repository sees, by the names
+    /// that they have within it.
+    ///
+    /// Unless the root module allows several versions of a module, this takes only the
+    /// workspace's `MODULE.bazel` file to know, so that nothing is downloaded.
+    pub(crate) async fn main_repo_mapping(&self) -> anyhow::Result<IndexMap<String, String>> {
+        let root = self.root_module().await?;
+        if let Some(mapping) = crate::bazel::bzlmod::graph::root_repo_mapping(&root)? {
+            return Ok(mapping);
+        }
+        let graph = self.module_graph().await?;
+        Ok(graph
+            .repo_mapping(&ModuleKey::ROOT)
+            .expect("the root module is in the graph"))
+    }
+
+    /// The canonical names of the repositories of `bazel_tools`, whose `MODULE.bazel` file
+    /// declares `module`, and of the modules that it depends on, by the names that they have
+    /// within `@bazel_tools`.
+    ///
+    /// Like [`Self::main_repo_mapping`], this takes no download unless the root module allows
+    /// several versions of a module.
+    pub(crate) async fn bazel_tools_repo_mapping(
+        &self,
+        module: &ModuleFile,
+    ) -> anyhow::Result<IndexMap<String, String>> {
+        let key = ModuleKey::bazel_tools();
+        let root = self.root_module().await?;
+        if let Some(mapping) = crate::bazel::bzlmod::graph::module_deps_mapping(&root, &key, module)
+        {
+            return Ok(mapping);
+        }
+        let graph = self.module_graph().await?;
+        Ok(graph
+            .module_deps_mapping(&key)
+            .expect("every module depends on bazel_tools"))
+    }
+
+    /// Defines `repo` as a repository that razel can't provide yet, as it would have to be
+    /// fetched, unless the repository is already defined.
+    pub(crate) fn add_unavailable_repository(&self, repo: &CanonicalRepo<'_>) {
+        if repo.is_main() {
+            return;
+        }
+        let repo = CanonicalRepo::new(repo.as_ref().to_owned());
+        let error = crate::bazel::repo::unavailable(&repo);
+        self.add_repository(repo, async move { Err(error) });
     }
 
     /// Defines a repository, unless it is already defined: modules that depend on a builtin
@@ -491,9 +610,10 @@ mod tests {
     fn test_workspace_keeping(recent: usize) -> Arc<Workspace> {
         Arc::new(Workspace {
             path: PathBuf::new(),
-            invocation_options: Arc::new(InvocationOptions {
-                ignore_dev_dependency: false,
-            }),
+            invocation_options: Arc::new(InvocationOptions::default()),
+            http: Arc::new(crate::http_cache::testing::FakeHttp::default()),
+            root_module: tokio::sync::OnceCell::new(),
+            module_graph: tokio::sync::OnceCell::new(),
             repositories: RwLock::new(HashMap::new()),
             loaded_deps: RwLock::new(HashMap::new()),
             loaded_packages: RwLock::new(HashMap::new()),
@@ -674,14 +794,9 @@ mod tests {
         temp.child("BUILD.bazel")
             .write_str("filegroup(name = \"present\")\n")
             .unwrap();
-        let workspace = Workspace::new(
-            temp.path(),
-            Arc::new(InvocationOptions {
-                ignore_dev_dependency: false,
-            }),
-        )
-        .await
-        .unwrap();
+        let workspace = Workspace::new(temp.path(), Arc::new(InvocationOptions::default()))
+            .await
+            .unwrap();
         let expand = |target_kind: TargetPatternKind<'static>| {
             workspace
                 .clone()
@@ -738,14 +853,9 @@ mod tests {
                 .write_str("filegroup(name = \"group\")\n")
                 .unwrap();
         }
-        let workspace = Workspace::new(
-            temp.path(),
-            Arc::new(InvocationOptions {
-                ignore_dev_dependency: false,
-            }),
-        )
-        .await
-        .unwrap();
+        let workspace = Workspace::new(temp.path(), Arc::new(InvocationOptions::default()))
+            .await
+            .unwrap();
         *workspace.recent_packages.lock().unwrap() = RecentPackages::new(1);
         let mut targets = workspace.clone().expand_pattern(TargetPattern {
             repo: Repo::Canonical(MAIN_REPO),
