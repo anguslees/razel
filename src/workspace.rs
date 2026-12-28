@@ -476,6 +476,37 @@ impl fmt::Display for NoSuchTarget {
 
 impl std::error::Error for NoSuchTarget {}
 
+#[derive(Debug)]
+enum PatternSelection<'a> {
+    Exact(Cow<'a, str>),
+    AllRules,
+    AllTargets,
+}
+
+fn select_targets<'a>(
+    package: &'a Package,
+    selection: &'a PatternSelection<'_>,
+) -> impl Iterator<Item = ExpandedTarget> + 'a {
+    package
+        .targets()
+        .filter(move |target| match selection {
+            PatternSelection::Exact(name) => target.name() == name,
+            PatternSelection::AllRules => matches!(target.target(), Target::Rule(_)),
+            PatternSelection::AllTargets => true,
+        })
+        .map(expand_target)
+}
+
+fn expand_target(target: TargetView<'_>) -> ExpandedTarget {
+    let label = target.label().clone().into_owned();
+    let kind = match target.target() {
+        Target::Rule(rule) => ExpandedTargetKind::Rule(rule.rule_class().display_name().to_owned()),
+        Target::SourceFile(_) => ExpandedTargetKind::SourceFile,
+        Target::GeneratedFile(_) => ExpandedTargetKind::GeneratedFile,
+    };
+    ExpandedTarget { label, kind }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,35 +817,4 @@ mod tests {
         assert!(targets.next().await.is_none());
         assert_eq!(expanded.len(), paths.len());
     }
-}
-
-#[derive(Debug)]
-enum PatternSelection<'a> {
-    Exact(Cow<'a, str>),
-    AllRules,
-    AllTargets,
-}
-
-fn select_targets<'a>(
-    package: &'a Package,
-    selection: &'a PatternSelection<'_>,
-) -> impl Iterator<Item = ExpandedTarget> + 'a {
-    package
-        .targets()
-        .filter(move |target| match selection {
-            PatternSelection::Exact(name) => target.name() == name,
-            PatternSelection::AllRules => matches!(target.target(), Target::Rule(_)),
-            PatternSelection::AllTargets => true,
-        })
-        .map(expand_target)
-}
-
-fn expand_target(target: TargetView<'_>) -> ExpandedTarget {
-    let label = target.label().clone().into_owned();
-    let kind = match target.target() {
-        Target::Rule(rule) => ExpandedTargetKind::Rule(rule.rule_class().display_name().to_owned()),
-        Target::SourceFile(_) => ExpandedTargetKind::SourceFile,
-        Target::GeneratedFile(_) => ExpandedTargetKind::GeneratedFile,
-    };
-    ExpandedTarget { label, kind }
 }
