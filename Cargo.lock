@@ -267,6 +267,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "asyncband"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f8c3aee04858b8465f8ff6877f5fc2cbc9a56125b13963eb69e3e3ff93200c"
+
+[[package]]
 name = "atomic"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2030,24 +2036,24 @@ dependencies = [
 
 [[package]]
 name = "fastrace"
-version = "0.7.19"
+version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcef89a7c5b37f7c13551af01f509cbd5d32a8644c27423623639eb923cc2973"
+checksum = "cd1571536d03e8ce27c0cb17bfe3b6afd3c2076f2c7e2fac12a637a197a16bf1"
 dependencies = [
+ "asyncband",
  "fastant",
  "fastrace-macro",
  "parking_lot 0.12.5",
  "pin-project",
  "rand 0.10.5",
- "rtrb",
  "serde",
 ]
 
 [[package]]
 name = "fastrace-macro"
-version = "0.7.19"
+version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f1fdb97ada2fde7912c9cab29b560d550ccc467ca1f39c952ce4b05f8d152b3"
+checksum = "f0caeed82205d3a938fa355a6d5fb47e1bbd70d31e651b8b45e0206b199ee4f7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5099,12 +5105,6 @@ checksum = "7043b63bd0cd1aaa628e476b80e6d4023a3b50eb32789f2728908107bd0c793a"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "rtrb"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rust_decimal"
